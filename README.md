@@ -7,7 +7,7 @@ The ESP32 camera captures images and transmits them to an Android device via Blu
 ## System Architecture
 
 ```text
-ESP32 Camera
+XIAO ESP32S3 Sense
       │
       │ Bluetooth
       │ JPEG
@@ -27,21 +27,43 @@ Android App
 
 | Item | Specification |
 |---|---|
+| Board | XIAO ESP32S3 Sense |
 | Image Format | JPEG |
 | Resolution | 320 × 240 |
 | Target Frame Rate | 10 FPS |
-| Transmission | Bluetooth |
+| Transmission | Bluetooth Low Energy (BLE) |
 | AI Processing | On-device |
 
 ## Project Goals
 
 - [ ] Receive JPEG images from the ESP32 on Android
-- [ ] Support 320 × 240 image transmission
 - [ ] Achieve a target transmission rate of 10 FPS
 - [ ] Run YOLO object detection on the Android device
 - [ ] Run a local LLM on the Android device
 - [ ] Provide environmental information using Text-to-Speech
 - [ ] Integrate the complete ESP32 → Android → AI → Speech pipeline
+
+## Development Progress
+
+### ESP32 Camera
+
+- [x] Initialize XIAO ESP32S3 Sense camera
+- [x] Capture images in JPEG format
+- [x] Set image resolution to 320 × 240 (QVGA)
+- [x] Store camera frame buffer in PSRAM
+- [x] Verify complete JPEG data (`FF D8` → `FF D9`)
+- [ ] Implement BLE server
+- [ ] Transmit JPEG images via BLE
+- [ ] Optimize image transmission frame rate
+
+### Android App
+
+- [ ] Connect to XIAO ESP32S3 Sense via BLE
+- [ ] Receive and reconstruct JPEG images
+- [ ] Display received images
+- [ ] Integrate YOLO object detection
+- [ ] Integrate local LLM
+- [ ] Integrate Text-to-Speech
 
 ## Project Structure
 
@@ -56,4 +78,4 @@ BlindAssistGlasses/
 
 ## Status
 
- Under Development
+🚧 Under Development

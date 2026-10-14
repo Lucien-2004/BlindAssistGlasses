@@ -1,3 +1,16 @@
 <resources>
-    <string name="app_name">BlindAssist</string>
+    <string name="app_name">ClearPath AI</string>
+    <string name="talk">按一下說話</string>
+    <string name="listening">聆聽中…</string>
+    <string name="describe">前面有什麼</string>
+    <string name="stop_nav">停止導航</string>
+    <string name="choose_source">影像來源</string>
+    <string name="status_idle">說出「帶我去全家便利商店」開始導航</string>
+    <string name="welcome">ClearPath 已啟動。按下畫面下方的大按鈕，說出想去的地方。</string>
+    <string name="help">你可以說：帶我去某個地方、附近的便利商店、前面有什麼、再說一次、停止導航。</string>
+    <string name="source_phone">手機鏡頭（測試用）</string>
+    <string name="source_wifi">眼鏡（Wi-Fi）</string>
+    <string name="wifi_host_title">眼鏡的 IP 位址</string>
+    <string name="wifi_host_hint">留空＝自動尋找（建議）</string>
+    <string name="model_missing">找不到 YOLO 模型，只使用超聲波偵測</string>
 </resources>

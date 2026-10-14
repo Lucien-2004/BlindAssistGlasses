@@ -5,3 +5,6 @@
 # OS
 .DS_Store
 Thumbs.db
+# ESP32 Wi-Fi credentials
+esp32/**/secrets.h
+esp32/**/build/

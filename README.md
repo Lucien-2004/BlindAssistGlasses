@@ -52,15 +52,15 @@ Android App
 - [x] Set image resolution to 320 × 240 (QVGA)
 - [x] Store camera frame buffer in PSRAM
 - [x] Verify complete JPEG data (`FF D8` → `FF D9`)
-- [ ] Implement BLE server
-- [ ] Transmit JPEG images via BLE
+- [x] Implement BLE server (hardware validation pending)
+- [x] Implement BLE JPEG transmission (hardware validation pending)
 - [ ] Optimize image transmission frame rate
 
 ### Android App
 
-- [ ] Connect to XIAO ESP32S3 Sense via BLE
-- [ ] Receive and reconstruct JPEG images
-- [ ] Display received images
+- [x] Implement Android BLE camera connection (hardware validation pending)
+- [x] Implement JPEG packet reconstruction
+- [x] Implement received JPEG display
 - [ ] Integrate YOLO object detection
 - [ ] Integrate local LLM
 - [ ] Integrate Text-to-Speech
@@ -79,3 +79,7 @@ BlindAssistGlasses/
 ## Status
 
 🚧 Under Development
+
+## Android BLE Camera App
+
+See [setup, packet protocol, and usage](docs/data-inspector.md). The image payload is binary JPEG, not JSON. The 10 FPS rate is a target pending real-device measurement; AI integration remains future work.

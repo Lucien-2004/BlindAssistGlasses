@@ -85,7 +85,7 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
             null
         }
         monitor = ObstacleMonitor(detector, speaker, this)
-        navigator = Navigator(this, MapsClient(BuildConfig.MAPS_API_KEY), speaker, lifecycleScope) { msg ->
+        navigator = Navigator(this, MapsClient(this, BuildConfig.MAPS_API_KEY), speaker, lifecycleScope) { msg ->
             runOnUiThread { statusText.text = msg }
         }
         voice = VoiceCommandListener(this, this)

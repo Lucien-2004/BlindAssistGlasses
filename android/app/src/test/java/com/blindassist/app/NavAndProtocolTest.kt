@@ -97,6 +97,12 @@ class NavAndProtocolTest {
     }
 
     @Test
+    fun certFingerprintIsUppercaseHexWithoutColons() {
+        // SHA-1("abc"), the FIPS 180 test vector.
+        assertEquals("A9993E364706816ABA3E25717850C26C9CD0D89D", MapsClient.certSha1Hex("abc".toByteArray()))
+    }
+
+    @Test
     fun parsesDiscoveryBeacon() {
         assertEquals(8888, Esp32Discovery.parseBeacon("CLEARPATH 8888"))
         assertEquals(8888, Esp32Discovery.parseBeacon("CLEARPATH 8888\n"))

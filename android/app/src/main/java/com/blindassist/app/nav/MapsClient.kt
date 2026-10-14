@@ -1,10 +1,14 @@
 package com.blindassist.app.nav
 
+import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
+import java.security.MessageDigest
 
 data class Place(val name: String, val address: String, val location: LatLng)
 
@@ -15,8 +19,17 @@ class MapsException(message: String) : IOException(message)
  * destination and Routes API computeRoutes (WALK) for the turn-by-turn steps.
  * Routes API is the successor to the Directions API named in the proposal.
  * Blocking; call from a background dispatcher.
+ *
+ * [androidPackage] / [androidCertSha1] identify this app so the API key can be restricted to
+ * "Android apps" in Google Cloud Console (REST calls must send these headers themselves).
  */
-class MapsClient(private val apiKey: String) {
+class MapsClient(
+    private val apiKey: String,
+    private val androidPackage: String? = null,
+    private val androidCertSha1: String? = null,
+) {
+    constructor(context: Context, apiKey: String) :
+        this(apiKey, context.packageName, signingCertSha1(context))
 
     val hasKey get() = apiKey.isNotBlank()
 
@@ -64,6 +77,8 @@ class MapsClient(private val apiKey: String) {
             conn.doOutput = true
             conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
             conn.setRequestProperty("X-Goog-Api-Key", apiKey)
+            androidPackage?.let { conn.setRequestProperty("X-Android-Package", it) }
+            androidCertSha1?.let { conn.setRequestProperty("X-Android-Cert", it) }
             conn.setRequestProperty("X-Goog-FieldMask", fieldMask)
             conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
             val code = conn.responseCode
@@ -77,6 +92,23 @@ class MapsClient(private val apiKey: String) {
     }
 
     companion object {
+        /** SHA-1 of the APK signing certificate, uppercase hex without colons (Google's format). */
+        @Suppress("DEPRECATION")
+        fun signingCertSha1(context: Context): String? = runCatching {
+            val pm = context.packageManager
+            val certs = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                val info = pm.getPackageInfo(context.packageName, PackageManager.GET_SIGNING_CERTIFICATES)
+                info.signingInfo?.apkContentsSigners
+            } else {
+                pm.getPackageInfo(context.packageName, PackageManager.GET_SIGNATURES).signatures
+            }
+            val cert = certs?.firstOrNull() ?: return null
+            certSha1Hex(cert.toByteArray())
+        }.getOrNull()
+
+        fun certSha1Hex(certBytes: ByteArray): String =
+            MessageDigest.getInstance("SHA-1").digest(certBytes).joinToString("") { "%02X".format(it) }
+
         fun parsePlaces(json: String): List<Place> {
             val places = JSONObject(json).optJSONArray("places") ?: return emptyList()
             return (0 until places.length()).mapNotNull { i ->

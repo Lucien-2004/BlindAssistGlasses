@@ -15,6 +15,16 @@ MAPS_API_KEY=AIza...
 
 沒有金鑰時避障功能照常運作，只有導航會說「尚未設定 Google Maps 金鑰」。
 
+### 金鑰限制（Android 應用程式）
+
+App 每次呼叫 Google 都會帶上 `X-Android-Package` 與 `X-Android-Cert`（簽章 SHA-1），
+所以金鑰可以在 Cloud Console 設成「Android 應用程式」限制，別人拿到金鑰也無法使用。
+
+- 套件名稱：`com.blindassist.app`
+- SHA-1：**每台電腦的 debug 簽章都不同**。在誰的電腦編譯 APK，就要把那台電腦的 SHA-1 加到同一把金鑰
+  （Android Studio → Gradle → app → Tasks → android → `signingReport`，一把金鑰可加多組）。
+- 沒加到 SHA-1 的電腦編出來的 APK，導航會出現「地圖服務錯誤 403」。
+
 ## 使用方式
 
 | 操作 | 功能 |

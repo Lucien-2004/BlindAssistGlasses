@@ -2,21 +2,23 @@
 
 **BlindAssistGlasses** is an AI-powered assistive smart glasses project designed to help visually impaired users understand their surroundings.
 
-The ESP32 camera captures images and transmits them to an Android device via Bluetooth. The Android application performs on-device AI processing and provides environmental information to the user through speech.
+The ESP32 camera captures images and transmits them to an Android device over Wi-Fi. The Android application performs on-device AI processing and provides environmental information to the user through speech.
 
 ## System Architecture
 
 ```text
-XIAO ESP32S3 Sense
+XIAO ESP32S3 Sense  (camera + ultrasonic sensors)
       │
-      │ Bluetooth
-      │ JPEG
+      │ Wi-Fi (phone hotspot, auto-discovery)
+      │ JPEG + distances
       ▼
 Android App
       │
       ├── Image Receiver
       ├── YOLO Object Detection
-      ├── Local LLM
+      ├── Camera + ultrasonic distance fusion
+      ├── Google Maps walking navigation
+      ├── Local LLM (planned)
       └── Text-to-Speech
               │
               ▼
@@ -31,17 +33,18 @@ Android App
 | Image Format | JPEG |
 | Resolution | 320 × 240 |
 | Target Frame Rate | 10 FPS |
-| Transmission | Bluetooth Low Energy (BLE) |
+| Transmission | Wi-Fi TCP (BLE is too slow for 10 FPS; ESP32-S3 has no Bluetooth Classic) |
+| Measured | 10.1 FPS, ~4.6 KB per frame |
 | AI Processing | On-device |
 
 ## Project Goals
 
-- [ ] Receive JPEG images from the ESP32 on Android
-- [ ] Achieve a target transmission rate of 10 FPS
-- [ ] Run YOLO object detection on the Android device
+- [x] Receive JPEG images from the ESP32 on Android
+- [x] Achieve a target transmission rate of 10 FPS
+- [x] Run YOLO object detection on the Android device
 - [ ] Run a local LLM on the Android device
-- [ ] Provide environmental information using Text-to-Speech
-- [ ] Integrate the complete ESP32 → Android → AI → Speech pipeline
+- [x] Provide environmental information using Text-to-Speech
+- [x] Integrate the complete ESP32 → Android → AI → Speech pipeline
 
 ## Development Progress
 
@@ -52,27 +55,33 @@ Android App
 - [x] Set image resolution to 320 × 240 (QVGA)
 - [x] Store camera frame buffer in PSRAM
 - [x] Verify complete JPEG data (`FF D8` → `FF D9`)
-- [ ] Implement BLE server
-- [ ] Transmit JPEG images via BLE
-- [ ] Optimize image transmission frame rate
+- [x] Stream JPEG images over Wi-Fi (`esp32/clearpath_glasses/`)
+- [x] Reach 10 FPS (measured 10.1 FPS)
+- [x] Read three ultrasonic sensors (left / centre / right)
+- [ ] Verify ultrasonic sensors on hardware
 
 ### Android App
 
-- [ ] Connect to XIAO ESP32S3 Sense via BLE
-- [ ] Receive and reconstruct JPEG images
-- [ ] Display received images
-- [ ] Integrate YOLO object detection
-- [ ] Integrate local LLM
-- [ ] Integrate Text-to-Speech
+- [x] Find and connect to XIAO ESP32S3 Sense over Wi-Fi
+- [x] Receive and decode JPEG images
+- [x] Display received images with detection boxes
+- [x] Integrate YOLO object detection (YOLOv8n, LiteRT)
+- [x] Integrate Text-to-Speech obstacle warnings
+- [x] Voice commands and Google Maps walking navigation
+- [ ] Integrate Whisper speech recognition
+- [ ] Integrate local LLM (Gemma)
 
 ## Project Structure
 
 ```text
 BlindAssistGlasses/
-├── android/       # Android application
-├── esp32/         # ESP32 firmware
+├── android/       # Android application (open this folder in Android Studio)
+├── esp32/
+│   ├── clearpath_glasses/   # Glasses firmware (camera + ultrasonic over Wi-Fi)
+│   ├── BlindAssist_ESP32/   # Camera capture test sketch
+│   └── tools/               # PC test tools (fake glasses, stream receiver)
 ├── ai/            # AI models
-├── docs/          # Documentation
+├── docs/          # Documentation (android_app.md, esp32_protocol.md)
 └── README.md
 ```
 

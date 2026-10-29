@@ -80,6 +80,15 @@
         android:orientation="horizontal">
 
         <Button
+            android:id="@+id/askButton"
+            android:layout_width="0dp"
+            android:layout_height="72dp"
+            android:layout_margin="4dp"
+            android:layout_weight="1"
+            android:text="@string/ask"
+            android:textSize="17sp" />
+
+        <Button
             android:id="@+id/describeButton"
             android:layout_width="0dp"
             android:layout_height="72dp"

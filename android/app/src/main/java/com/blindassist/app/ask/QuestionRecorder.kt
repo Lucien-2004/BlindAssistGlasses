@@ -1,0 +1,107 @@
+package com.blindassist.app.ask
+
+import android.annotation.SuppressLint
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.media.MediaRecorder
+
+/**
+ * Records one spoken question from the phone microphone as 16 kHz mono WAV and stops by itself
+ * when the user finishes talking (see [SpeechEndDetector]). [stop] ends it early.
+ * The result is delivered on the recorder's own thread.
+ */
+class QuestionRecorder(private val onResult: (Result) -> Unit) {
+
+    sealed interface Result {
+        class Speech(val wav: ByteArray, val durationMs: Int) : Result
+        data object NoSpeech : Result
+        class Failed(val message: String) : Result
+    }
+
+    @Volatile private var stopRequested = false
+    @Volatile private var cancelled = false
+    @Volatile private var thread: Thread? = null
+
+    val isRecording: Boolean get() = thread?.isAlive == true
+
+    /** Caller must hold the RECORD_AUDIO permission. */
+    fun start() {
+        if (isRecording) return
+        stopRequested = false
+        cancelled = false
+        thread = Thread(::record, "question-recorder").also { it.start() }
+    }
+
+    /** Ends recording now and sends what was said. */
+    fun stop() {
+        stopRequested = true
+    }
+
+    /** Ends recording and throws it away; no result is delivered (e.g. the app went to the background). */
+    fun cancel() {
+        cancelled = true
+        stopRequested = true
+    }
+
+    private fun deliver(result: Result) {
+        if (!cancelled) onResult(result)
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun record() {
+        val minBuf = AudioRecord.getMinBufferSize(SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+        if (minBuf <= 0) return deliver(Result.Failed(MSG_MIC))
+        val audio = try {
+            AudioRecord(
+                MediaRecorder.AudioSource.VOICE_RECOGNITION, SAMPLE_RATE,
+                AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT,
+                maxOf(minBuf, FRAME_SAMPLES * 2 * 4),
+            )
+        } catch (e: Exception) {
+            return deliver(Result.Failed(MSG_MIC))
+        }
+        if (audio.state != AudioRecord.STATE_INITIALIZED) {
+            audio.release()
+            return deliver(Result.Failed(MSG_MIC))
+        }
+
+        val detector = SpeechEndDetector(frameMs = FRAME_MS)
+        val pcm = ShortArray(SAMPLE_RATE * MAX_SECONDS)
+        val frame = ShortArray(FRAME_SAMPLES)
+        var total = 0
+        try {
+            audio.startRecording()
+            while (!stopRequested && !detector.finished && total + FRAME_SAMPLES <= pcm.size) {
+                var got = 0
+                while (got < FRAME_SAMPLES) {
+                    val n = audio.read(frame, got, FRAME_SAMPLES - got)
+                    if (n <= 0) break
+                    got += n
+                }
+                if (got <= 0) break
+                System.arraycopy(frame, 0, pcm, total, got)
+                total += got
+                detector.feed(SpeechEndDetector.rms(frame, got))
+            }
+        } catch (e: Exception) {
+            return deliver(Result.Failed(MSG_MIC))
+        } finally {
+            try { audio.stop() } catch (_: Exception) {}
+            audio.release()
+        }
+
+        val durationMs = total * 1000 / SAMPLE_RATE
+        // Stopped by hand: send whatever was said, unless it was too short to be a question.
+        val usable = if (stopRequested) durationMs >= MIN_MANUAL_MS else detector.heardSpeech
+        deliver(if (usable) Result.Speech(WavEncoder.encode(pcm, SAMPLE_RATE, total), durationMs) else Result.NoSpeech)
+    }
+
+    companion object {
+        const val SAMPLE_RATE = 16_000
+        private const val FRAME_MS = 100
+        private const val FRAME_SAMPLES = SAMPLE_RATE * FRAME_MS / 1000
+        private const val MAX_SECONDS = 8
+        private const val MIN_MANUAL_MS = 500
+        private const val MSG_MIC = "麥克風無法使用，請確認沒有其他程式在錄音"
+    }
+}

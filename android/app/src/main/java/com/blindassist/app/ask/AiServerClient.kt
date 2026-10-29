@@ -1,0 +1,116 @@
+package com.blindassist.app.ask
+
+import java.io.IOException
+import java.net.ConnectException
+import java.net.HttpURLConnection
+import java.net.NoRouteToHostException
+import java.net.SocketTimeoutException
+import java.net.URL
+import java.net.UnknownHostException
+
+/**
+ * Talks to the AI server in the BlindAssistDevice repo (AiServer/test.py, port 8765), using its
+ * existing API unchanged:
+ *   POST /api/videoframe  image/jpeg → {"status": true}   (stores the "last frame")
+ *   POST /api/recognize   audio/wav  → audio/wav           (Whisper → Gemma on last frame → Piper)
+ *
+ * Blocking; call from a background thread. Every failure becomes an [AiServerException] whose
+ * [AiServerException.userMessage] can be spoken to the user as is.
+ */
+class AiServerClient(
+    baseUrl: String,
+    private val connectTimeoutMs: Int = 4000,
+    private val readTimeoutMs: Int = 120_000,
+) {
+    val baseUrl: String = normalizeBaseUrl(baseUrl)
+
+    class AiServerException(val userMessage: String, val detail: String, cause: Throwable? = null) :
+        IOException("$userMessage ($detail)", cause)
+
+    fun sendFrame(jpeg: ByteArray) {
+        post("/api/videoframe", "image/jpeg", jpeg)
+    }
+
+    /** Sends the recorded question; returns the spoken answer as WAV bytes. */
+    fun ask(wav: ByteArray): ByteArray {
+        val answer = post("/api/recognize", "audio/wav", wav)
+        if (answer.isEmpty()) throw AiServerException(MSG_FAILED, "empty answer")
+        return answer
+    }
+
+    private fun post(path: String, contentType: String, body: ByteArray): ByteArray {
+        if (baseUrl.isEmpty()) throw AiServerException(MSG_NO_URL, "no server url")
+        var connected = false
+        val conn = try {
+            URL(baseUrl + path).openConnection() as HttpURLConnection
+        } catch (e: Exception) {
+            throw AiServerException(MSG_BAD_URL, "bad url $baseUrl", e)
+        }
+        try {
+            conn.requestMethod = "POST"
+            conn.doOutput = true
+            conn.connectTimeout = connectTimeoutMs
+            conn.readTimeout = readTimeoutMs
+            conn.setRequestProperty("Content-Type", contentType)
+            conn.setFixedLengthStreamingMode(body.size)
+            conn.connect()
+            connected = true
+            conn.outputStream.use { it.write(body) }
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                val error = conn.errorStream?.use { it.readBytes() }?.toString(Charsets.UTF_8).orEmpty()
+                throw AiServerException(messageForStatus(code, error), "HTTP $code $path: $error")
+            }
+            return conn.inputStream.use { it.readBytes() }
+        } catch (e: AiServerException) {
+            throw e
+        } catch (e: SocketTimeoutException) {
+            throw AiServerException(if (connected) MSG_SLOW else MSG_UNREACHABLE, "timeout $path", e)
+        } catch (e: ConnectException) {
+            throw AiServerException(MSG_UNREACHABLE, "connect $path", e)
+        } catch (e: NoRouteToHostException) {
+            throw AiServerException(MSG_UNREACHABLE, "no route $path", e)
+        } catch (e: UnknownHostException) {
+            throw AiServerException(MSG_UNREACHABLE, "unknown host $path", e)
+        } catch (e: IOException) {
+            throw AiServerException(if (connected) MSG_FAILED else MSG_UNREACHABLE, "io $path: ${e.message}", e)
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    companion object {
+        const val DEFAULT_PORT = 8765
+
+        const val MSG_NO_URL = "還沒設定 AI 伺服器，請長按問問題設定"
+        const val MSG_BAD_URL = "AI 伺服器位址格式不對"
+        const val MSG_UNREACHABLE = "連不上 AI 伺服器，請確認筆電和手機在同一個網路"
+        const val MSG_SLOW = "AI 伺服器回應太久，請再試一次"
+        const val MSG_NO_FRAME = "AI 伺服器沒有收到畫面，請再試一次"
+        const val MSG_REJECTED = "AI 伺服器不接受這個格式"
+        const val MSG_FAILED = "AI 伺服器處理失敗，請再試一次"
+
+        /**
+         * "192.168.43.20" → "http://192.168.43.20:8765"; a scheme or port typed by the user is kept.
+         * Blank stays blank (= not configured).
+         */
+        fun normalizeBaseUrl(input: String): String {
+            var s = input.trim().trimEnd('/')
+            if (s.isEmpty()) return ""
+            val hasScheme = s.startsWith("http://", ignoreCase = true) || s.startsWith("https://", ignoreCase = true)
+            if (!hasScheme) {
+                val hostPart = s.substringBefore('/')
+                if (!hostPart.contains(':')) s = s.replaceFirst(hostPart, "$hostPart:$DEFAULT_PORT")
+                s = "http://$s"
+            }
+            return s
+        }
+
+        /** Maps the server's error responses (see AiServer/test.py) to something worth saying aloud. */
+        fun messageForStatus(code: Int, body: String): String = when {
+            code == 404 && body.contains("last image", ignoreCase = true) -> MSG_NO_FRAME
+            code == 400 -> MSG_REJECTED
+            else -> MSG_FAILED
+        }
+    }
+}

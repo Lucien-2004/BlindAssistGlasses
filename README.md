@@ -69,6 +69,7 @@ Android App
 - [x] Integrate Text-to-Speech obstacle warnings
 - [x] Voice commands and Google Maps walking navigation
 - [ ] Integrate Whisper speech recognition
+- [ ] Ask questions about the current view through the AI server (app side done, needs on-device test)
 - [ ] Integrate local LLM (Gemma)
 
 ## Project Structure
@@ -80,10 +81,16 @@ BlindAssistGlasses/
 │   ├── clearpath_glasses/   # Glasses firmware (camera + ultrasonic over Wi-Fi)
 │   ├── BlindAssist_ESP32/   # Camera capture test sketch
 │   └── tools/               # PC test tools (fake glasses, stream receiver)
+├── tools/         # mock_ai_server.py: stand-in for the AI server, no GPU needed
 ├── ai/            # AI models
 ├── docs/          # Documentation (android_app.md, esp32_protocol.md)
 └── README.md
 ```
+
+## Related Repository
+
+[BlindAssistDevice](https://github.com/tzicube/BlindAssistDevice): AI server (Whisper + Gemma + Piper) and family dashboard.
+The app's 「問問題」 button talks to its AI server; see `docs/android_app.md`.
 
 ## Status
 

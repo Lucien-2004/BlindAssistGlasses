@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The AI server (BlindAssistDevice AiServer/test.py) runs on a laptop on the phone's hotspot and
+     only speaks plain HTTP, and its IP changes, so cleartext HTTP is allowed. Google Maps calls
+     still use HTTPS. -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>

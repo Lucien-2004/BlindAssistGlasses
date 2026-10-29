@@ -3,8 +3,11 @@ package com.blindassist.app
 import android.Manifest
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.media.AudioManager
+import android.media.ToneGenerator
 import android.os.Bundle
 import android.text.InputType
+import android.util.Log
 import android.view.View
 import android.widget.Button
 import android.widget.EditText
@@ -16,7 +19,11 @@ import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
+import com.blindassist.app.ask.AiServerClient
+import com.blindassist.app.ask.AnswerPlayer
+import com.blindassist.app.ask.QuestionRecorder
 import com.blindassist.app.camera.Esp32StreamSource
 import com.blindassist.app.camera.FrameSource
 import com.blindassist.app.camera.PhoneCameraSource
@@ -31,6 +38,11 @@ import com.blindassist.app.speech.CommandParser
 import com.blindassist.app.speech.Speaker
 import com.blindassist.app.speech.VoiceCommandListener
 import com.blindassist.app.ui.DetectionOverlayView
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
+import kotlin.coroutines.cancellation.CancellationException
 
 class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommandListener.Callback {
 
@@ -42,6 +54,7 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
     private lateinit var sourceText: TextView
     private lateinit var perfText: TextView
     private lateinit var talkButton: Button
+    private lateinit var askButton: Button
 
     private lateinit var speaker: Speaker
     private var detector: YoloDetector? = null
@@ -50,6 +63,14 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
     private lateinit var voice: VoiceCommandListener
     private var source: FrameSource? = null
 
+    // Asking the AI server (BlindAssistDevice) about what is in front of the user.
+    private lateinit var recorder: QuestionRecorder
+    private lateinit var answerPlayer: AnswerPlayer
+    private var beeper: ToneGenerator? = null
+    @Volatile private var latestFrame: Bitmap? = null
+    /** True from pressing 問問題 until the answer has finished (main thread only). */
+    private var asking = false
+
     private val prefs by lazy { getSharedPreferences("clearpath", MODE_PRIVATE) }
     private var sourceType: SourceType
         get() = SourceType.entries.getOrElse(prefs.getInt("source", 0)) { SourceType.PHONE }
@@ -57,6 +78,10 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
     private var wifiHost: String
         get() = prefs.getString("wifi_host", "")!!
         set(value) = prefs.edit().putString("wifi_host", value).apply()
+    /** Set by long-pressing 問問題; AI_SERVER_URL in local.properties is the default. */
+    private var aiServerUrl: String
+        get() = prefs.getString("ai_server_url", null) ?: BuildConfig.AI_SERVER_URL
+        set(value) = prefs.edit().putString("ai_server_url", value).apply()
 
     private val permissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { restartSource() }
@@ -89,6 +114,12 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
             runOnUiThread { statusText.text = msg }
         }
         voice = VoiceCommandListener(this, this)
+        recorder = QuestionRecorder { result -> runOnUiThread { onQuestionRecorded(result) } }
+        answerPlayer = AnswerPlayer(this)
+        beeper = try { ToneGenerator(AudioManager.STREAM_MUSIC, 80) } catch (e: RuntimeException) { null }
+        askButton = findViewById(R.id.askButton)
+        askButton.setOnClickListener { onAskPressed() }
+        askButton.setOnLongClickListener { askServerUrl(); true }
 
         talkButton.setOnClickListener {
             if (voice.listening) voice.cancel() else startListening()
@@ -116,12 +147,15 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
         super.onStop()
         source?.stop()
         source = null
+        cancelQuestion()
     }
 
     override fun onDestroy() {
         super.onDestroy()
         navigator.stop(announce = false)
         voice.destroy()
+        cancelQuestion()
+        beeper?.release()
         monitor.shutdown()
         detector?.close()
         speaker.shutdown()
@@ -195,6 +229,7 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
     // --- ObstacleMonitor.Listener (worker thread) --------------------------------------------
 
     override fun onResult(frame: Bitmap, detections: List<Detection>, obstacles: List<Obstacle>, inferenceMs: Long) {
+        latestFrame = frame
         overlay.update(frame, obstacles)
         perfText.post { perfText.text = "YOLO $inferenceMs ms" }
     }
@@ -208,6 +243,8 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
     // --- Voice commands ---------------------------------------------------------------------------
 
     private fun startListening() {
+        if (recorder.isRecording) return  // the microphone is busy with a question
+        answerPlayer.stop()
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             permissionLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
             return
@@ -247,5 +284,155 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
 
     private fun setStatus(text: String) {
         statusText.text = text
+    }
+
+    // --- Asking the AI server -------------------------------------------------------------------
+    // Press 問問題 → beep → the user asks (e.g. 「這是什麼」) → recording stops by itself → the current
+    // frame and the question go to the AI server → its spoken answer is played. Press again to stop
+    // recording early; long-press to set the server address.
+
+    private fun onAskPressed() {
+        if (recorder.isRecording) {
+            recorder.stop()
+            return
+        }
+        if (asking) {
+            speaker.speak(getString(R.string.ask_busy), Speaker.Priority.URGENT)
+            return
+        }
+        if (AiServerClient.normalizeBaseUrl(aiServerUrl).isEmpty()) {
+            speaker.speak(AiServerClient.MSG_NO_URL, Speaker.Priority.URGENT)
+            askServerUrl()
+            return
+        }
+        if (latestFrame == null) {
+            speaker.speak(getString(R.string.ask_no_frame), Speaker.Priority.URGENT)
+            return
+        }
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            permissionLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
+            return
+        }
+        if (voice.listening) voice.cancel()
+        answerPlayer.stop()
+        asking = true
+        setQuietForMicrophone(true)
+        askButton.setText(R.string.ask_recording)
+        setStatus(getString(R.string.ask_recording_status))
+        // The beep tells someone who cannot see the screen when to start talking.
+        beeper?.startTone(ToneGenerator.TONE_PROP_BEEP, 150)
+        askButton.postDelayed({ if (asking && !recorder.isRecording) recorder.start() }, BEEP_LEAD_MS)
+    }
+
+    private fun onQuestionRecorded(result: QuestionRecorder.Result) {
+        setQuietForMicrophone(false)
+        askButton.setText(R.string.ask)
+        when (result) {
+            QuestionRecorder.Result.NoSpeech -> finishAsk(getString(R.string.ask_no_speech))
+            is QuestionRecorder.Result.Failed -> finishAsk(result.message)
+            is QuestionRecorder.Result.Speech -> sendQuestion(result.wav)
+        }
+    }
+
+    private fun sendQuestion(wav: ByteArray) {
+        val frame = latestFrame ?: return finishAsk(getString(R.string.ask_no_frame))
+        val client = AiServerClient(aiServerUrl)
+        setStatus(getString(R.string.ask_thinking))
+        speaker.speak(getString(R.string.ask_thinking))
+        lifecycleScope.launch {
+            val answer = try {
+                withContext(Dispatchers.IO) {
+                    client.sendFrame(frame.toJpeg())
+                    client.ask(wav)
+                }
+            } catch (e: AiServerClient.AiServerException) {
+                Log.w(TAG, "AI server: ${e.detail}", e)
+                return@launch finishAsk(e.userMessage)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "AI server request failed", e)
+                return@launch finishAsk(AiServerClient.MSG_FAILED)
+            }
+            if (!asking || !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+                asking = false
+                return@launch
+            }
+            setStatus(getString(R.string.ask_answering))
+            speaker.stop()
+            speaker.suppressed = true
+            val started = answerPlayer.play(answer) {
+                speaker.suppressed = false
+                asking = false
+                setStatus(getString(R.string.ask_done))
+            }
+            if (!started) finishAsk(getString(R.string.ask_play_failed))
+        }
+    }
+
+    private fun finishAsk(message: String) {
+        asking = false
+        setStatus(message)
+        speaker.speak(message)
+    }
+
+    /** Drops a question in progress, e.g. when the app goes to the background. */
+    private fun cancelQuestion() {
+        recorder.cancel()
+        answerPlayer.stop()
+        if (asking) {
+            asking = false
+            setQuietForMicrophone(false)
+            askButton.setText(R.string.ask)
+        }
+    }
+
+    /** Same quiet mode as while listening to a voice command: no warnings into the microphone. */
+    private fun setQuietForMicrophone(quiet: Boolean) {
+        monitor.paused = quiet
+        speaker.suppressed = quiet
+        if (quiet) speaker.stop()
+    }
+
+    private fun askServerUrl() {
+        val input = EditText(this).apply {
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            setText(aiServerUrl)
+            hint = getString(R.string.ai_server_hint)
+        }
+        val pad = (20 * resources.displayMetrics.density).toInt()
+        val container = android.widget.FrameLayout(this).apply {
+            setPadding(pad, pad / 2, pad, 0)
+            addView(input)
+        }
+        AlertDialog.Builder(this)
+            .setTitle(R.string.ai_server_title)
+            .setView(container)
+            .setPositiveButton(android.R.string.ok) { _, _ ->
+                aiServerUrl = input.text.toString().trim()
+                val url = AiServerClient.normalizeBaseUrl(aiServerUrl)
+                setStatus(if (url.isEmpty()) getString(R.string.ai_server_cleared) else getString(R.string.ai_server_set, url))
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
+    /** JPEG for the AI server, at most [MAX_UPLOAD_WIDTH] wide (the glasses send 320×240 anyway). */
+    private fun Bitmap.toJpeg(): ByteArray {
+        val scaled = if (width > MAX_UPLOAD_WIDTH) {
+            Bitmap.createScaledBitmap(this, MAX_UPLOAD_WIDTH, height * MAX_UPLOAD_WIDTH / width, true)
+        } else {
+            this
+        }
+        val out = ByteArrayOutputStream()
+        scaled.compress(Bitmap.CompressFormat.JPEG, 85, out)
+        if (scaled !== this) scaled.recycle()
+        return out.toByteArray()
+    }
+
+    companion object {
+        private const val TAG = "ClearPath"
+        private const val BEEP_LEAD_MS = 250L
+        private const val MAX_UPLOAD_WIDTH = 640
     }
 }

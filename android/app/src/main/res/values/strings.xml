@@ -7,10 +7,24 @@
     <string name="choose_source">影像來源</string>
     <string name="status_idle">說出「帶我去全家便利商店」開始導航</string>
     <string name="welcome">ClearPath 已啟動。按下畫面下方的大按鈕，說出想去的地方。</string>
-    <string name="help">你可以說：帶我去某個地方、附近的便利商店、前面有什麼、再說一次、停止導航。</string>
+    <string name="help">你可以說：帶我去某個地方、附近的便利商店、前面有什麼、再說一次、停止導航。想問眼前的東西，按「問問題」，聽到嗶聲後發問。</string>
     <string name="source_phone">手機鏡頭（測試用）</string>
     <string name="source_wifi">眼鏡（Wi-Fi）</string>
     <string name="wifi_host_title">眼鏡的 IP 位址</string>
     <string name="wifi_host_hint">留空＝自動尋找（建議）</string>
     <string name="model_missing">找不到 YOLO 模型，只使用超聲波偵測</string>
+    <string name="ask">問問題</string>
+    <string name="ask_recording">錄音中…</string>
+    <string name="ask_recording_status">嗶聲後請發問，例如「這是什麼」，說完會自動送出</string>
+    <string name="ask_thinking">收到，正在分析畫面</string>
+    <string name="ask_answering">AI 回答中…</string>
+    <string name="ask_done">回答完畢，可以再按問問題</string>
+    <string name="ask_no_speech">沒有聽到問題，請再按一次問問題</string>
+    <string name="ask_no_frame">還沒有畫面，請等影像出來再問</string>
+    <string name="ask_busy">上一個問題還在處理</string>
+    <string name="ask_play_failed">回答的聲音無法播放</string>
+    <string name="ai_server_title">AI 伺服器位址</string>
+    <string name="ai_server_hint">筆電的 IP，例如 192.168.43.20（預設連接埠 8765）</string>
+    <string name="ai_server_set">AI 伺服器：%1$s</string>
+    <string name="ai_server_cleared">已清除 AI 伺服器位址</string>
 </resources>

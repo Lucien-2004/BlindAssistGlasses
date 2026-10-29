@@ -20,9 +20,19 @@ import java.net.UnknownHostException
 class AiServerClient(
     baseUrl: String,
     private val connectTimeoutMs: Int = 4000,
-    private val readTimeoutMs: Int = 120_000,
+    // The first question after the server starts also loads Whisper and Gemma, which can be slow.
+    private val readTimeoutMs: Int = 90_000,
 ) {
     val baseUrl: String = normalizeBaseUrl(baseUrl)
+
+    @Volatile private var active: HttpURLConnection? = null
+    @Volatile private var cancelled = false
+
+    /** Aborts a request in progress from another thread; the waiting call fails right away. */
+    fun cancel() {
+        cancelled = true
+        active?.disconnect()
+    }
 
     class AiServerException(val userMessage: String, val detail: String, cause: Throwable? = null) :
         IOException("$userMessage ($detail)", cause)
@@ -40,13 +50,16 @@ class AiServerClient(
 
     private fun post(path: String, contentType: String, body: ByteArray): ByteArray {
         if (baseUrl.isEmpty()) throw AiServerException(MSG_NO_URL, "no server url")
+        if (cancelled) throw AiServerException(MSG_FAILED, "cancelled")
         var connected = false
         val conn = try {
             URL(baseUrl + path).openConnection() as HttpURLConnection
         } catch (e: Exception) {
             throw AiServerException(MSG_BAD_URL, "bad url $baseUrl", e)
         }
+        active = conn
         try {
+            if (cancelled) throw AiServerException(MSG_FAILED, "cancelled")
             conn.requestMethod = "POST"
             conn.doOutput = true
             conn.connectTimeout = connectTimeoutMs
@@ -75,6 +88,7 @@ class AiServerClient(
         } catch (e: IOException) {
             throw AiServerException(if (connected) MSG_FAILED else MSG_UNREACHABLE, "io $path: ${e.message}", e)
         } finally {
+            active = null
             conn.disconnect()
         }
     }

@@ -40,6 +40,8 @@ import com.blindassist.app.speech.Speaker
 import com.blindassist.app.speech.VoiceCommandListener
 import com.blindassist.app.ui.DetectionOverlayView
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
@@ -71,6 +73,10 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
     @Volatile private var latestFrame: Bitmap? = null
     /** True from pressing 問問題 until the answer has finished (main thread only). */
     private var asking = false
+    private var askJob: Job? = null
+    private var askClient: AiServerClient? = null
+    /** Bumped on cancel, so late results of an abandoned question are ignored. */
+    private var askGeneration = 0
 
     private val prefs by lazy { getSharedPreferences("clearpath", MODE_PRIVATE) }
     private var sourceType: SourceType
@@ -300,7 +306,9 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
             return
         }
         if (asking) {
-            speaker.speak(getString(R.string.ask_busy), Speaker.Priority.URGENT)
+            // Waiting for (or listening to) an answer: pressing again cancels it, so nobody gets stuck.
+            cancelQuestion()
+            finishAsk(getString(R.string.ask_cancelled))
             return
         }
         if (AiServerClient.normalizeBaseUrl(aiServerUrl).isEmpty()) {
@@ -344,24 +352,38 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
     private fun sendQuestion(wav: ByteArray) {
         val frame = latestFrame ?: return finishAsk(getString(R.string.ask_no_frame))
         val client = AiServerClient(aiServerUrl)
-        setStatus(getString(R.string.ask_thinking))
+        val generation = ++askGeneration
+        askClient = client
+        setStatus(getString(R.string.ask_thinking_status))
         speaker.speak(getString(R.string.ask_thinking))
-        lifecycleScope.launch {
+        askJob = lifecycleScope.launch {
+            // Silence while the model works sounds like a hang to someone who cannot see the screen.
+            val reminder = launch {
+                while (true) {
+                    delay(STILL_THINKING_EVERY_MS)
+                    speaker.speak(getString(R.string.ask_still_thinking))
+                }
+            }
             val answer = try {
                 withContext(Dispatchers.IO) {
                     client.sendFrame(frame.toJpeg())
                     client.ask(wav)
                 }
-            } catch (e: AiServerClient.AiServerException) {
-                Log.w(TAG, "AI server: ${e.detail}", e)
-                return@launch finishAsk(e.userMessage)
             } catch (e: CancellationException) {
                 throw e
+            } catch (e: AiServerClient.AiServerException) {
+                if (generation != askGeneration) return@launch
+                Log.w(TAG, "AI server: ${e.detail}", e)
+                return@launch finishAsk(e.userMessage)
             } catch (e: Exception) {
+                if (generation != askGeneration) return@launch
                 Log.w(TAG, "AI server request failed", e)
                 return@launch finishAsk(AiServerClient.MSG_FAILED)
+            } finally {
+                reminder.cancel()
             }
-            if (!asking || !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+            if (generation != askGeneration || !asking) return@launch
+            if (!lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
                 asking = false
                 return@launch
             }
@@ -369,11 +391,13 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
             speaker.stop()
             speaker.suppressed = true
             val started = answerPlayer.play(answer) {
-                speaker.suppressed = false
-                asking = false
-                setStatus(getString(R.string.ask_done))
+                if (generation == askGeneration) {
+                    speaker.suppressed = false
+                    asking = false
+                    setStatus(getString(R.string.ask_done))
+                }
             }
-            if (!started) finishAsk(getString(R.string.ask_play_failed))
+            if (!started && generation == askGeneration) finishAsk(getString(R.string.ask_play_failed))
         }
     }
 
@@ -385,6 +409,11 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
 
     /** Drops a question in progress, e.g. when the app goes to the background. */
     private fun cancelQuestion() {
+        askGeneration++
+        askJob?.cancel()
+        askJob = null
+        askClient?.cancel()  // unblocks a request that is still waiting for the server
+        askClient = null
         recorder.cancel()
         answerPlayer.stop()
         if (asking) {
@@ -441,6 +470,7 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
         private const val TAG = "ClearPath"
         private const val BEEP_LEAD_MS = 250L
         private const val MAX_UPLOAD_WIDTH = 640
+        private const val STILL_THINKING_EVERY_MS = 10_000L
         private const val ANDROID_17 = 37
         private const val PERMISSION_LOCAL_NETWORK = "android.permission.ACCESS_LOCAL_NETWORK"
     }

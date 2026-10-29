@@ -17,11 +17,13 @@
     <string name="ask_recording">錄音中…</string>
     <string name="ask_recording_status">嗶聲後請發問，例如「這是什麼」，說完會自動送出</string>
     <string name="ask_thinking">收到，正在分析畫面</string>
+    <string name="ask_thinking_status">收到，正在分析畫面（再按問問題可取消）</string>
+    <string name="ask_still_thinking">還在分析，請稍等</string>
     <string name="ask_answering">AI 回答中…</string>
     <string name="ask_done">回答完畢，可以再按問問題</string>
     <string name="ask_no_speech">沒有聽到問題，請再按一次問問題</string>
     <string name="ask_no_frame">還沒有畫面，請等影像出來再問</string>
-    <string name="ask_busy">上一個問題還在處理</string>
+    <string name="ask_cancelled">已取消這個問題</string>
     <string name="ask_play_failed">回答的聲音無法播放</string>
     <string name="ai_server_title">AI 伺服器位址</string>
     <string name="ai_server_hint">筆電的 IP，例如 192.168.43.20（預設連接埠 8765）</string>

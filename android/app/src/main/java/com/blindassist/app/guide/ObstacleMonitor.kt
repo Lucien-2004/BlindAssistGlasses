@@ -38,6 +38,7 @@ class ObstacleMonitor(
     @Volatile private var lastLowLightWarning = 0L
     @Volatile var lastObstacles: List<Obstacle> = emptyList()
         private set
+    private val recent = RecentObstacles()
 
     /** Warnings stay quiet while this is true (e.g. while the user is speaking a command). */
     @Volatile var paused = false
@@ -56,7 +57,8 @@ class ObstacleMonitor(
 
     override fun onStatus(message: String) = listener.onStatus(message)
 
-    fun describeScene(): String = ObstacleAnnouncer.describe(lastObstacles)
+    /** Uses the last moment, not only the newest frame, because detections flicker between frames. */
+    fun describeScene(): String = ObstacleAnnouncer.describe(recent.forDescription(now()))
 
     fun shutdown() {
         worker.shutdownNow()
@@ -102,6 +104,7 @@ class ObstacleMonitor(
         val sonar = ultrasonic?.takeIf { now() - ultrasonicAt < 1500 }
         val obstacles = fuser.fuse(detections, sonar, lowLight)
         lastObstacles = obstacles
+        recent.update(obstacles, now())
         if (!paused) {
             announcer.evaluate(obstacles, now())?.let {
                 speaker.speak(it.text, if (it.urgent) Speaker.Priority.URGENT else Speaker.Priority.LOW)

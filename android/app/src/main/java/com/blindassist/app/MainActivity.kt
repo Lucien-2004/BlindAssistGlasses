@@ -153,6 +153,8 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
 
     override fun onStop() {
         super.onStop()
+        // Also drops a pending automatic retry, so recognition never restarts in the background.
+        voice.cancel()
         source?.stop()
         source = null
         cancelQuestion()

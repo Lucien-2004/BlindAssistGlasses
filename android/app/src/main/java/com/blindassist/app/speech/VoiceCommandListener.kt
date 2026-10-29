@@ -3,6 +3,8 @@ package com.blindassist.app.speech
 import android.content.Context
 import android.content.Intent
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
@@ -28,6 +30,9 @@ class VoiceCommandListener(
     var listening = false
         private set
 
+    private val handler = Handler(Looper.getMainLooper())
+    private var retriesLeft = 0
+
     init {
         recognizer?.setRecognitionListener(object : RecognitionListener {
             override fun onReadyForSpeech(params: Bundle?) {}
@@ -39,12 +44,28 @@ class VoiceCommandListener(
             override fun onEvent(eventType: Int, params: Bundle?) {}
 
             override fun onResults(results: Bundle?) {
-                setListening(false)
                 val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
-                if (text.isNullOrBlank()) callback.onFailure("沒有聽清楚，請再說一次") else callback.onText(text)
+                if (text.isNullOrBlank()) {
+                    // An empty result is the same as "no match": try again before bothering the user.
+                    if (listening && VoiceRetryPolicy.shouldRetry(SpeechRecognizer.ERROR_NO_MATCH, retriesLeft)) {
+                        retriesLeft--
+                        scheduleRetry()
+                        return
+                    }
+                    setListening(false)
+                    callback.onFailure("沒有聽清楚，請再說一次")
+                } else {
+                    setListening(false)
+                    callback.onText(text)
+                }
             }
 
             override fun onError(error: Int) {
+                if (listening && VoiceRetryPolicy.shouldRetry(error, retriesLeft)) {
+                    retriesLeft--
+                    scheduleRetry()
+                    return
+                }
                 setListening(false)
                 callback.onFailure(
                     when (error) {
@@ -62,21 +83,38 @@ class VoiceCommandListener(
     fun start() {
         val r = recognizer ?: return callback.onFailure("這支手機沒有語音辨識服務")
         if (listening) return
-        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "zh-TW")
-            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
-        }
+        retriesLeft = VoiceRetryPolicy.MAX_RETRIES
         setListening(true)
-        r.startListening(intent)
+        r.startListening(buildIntent())
     }
 
     fun cancel() {
+        // Stop any pending retry first, so the recogniser's own cancel callback cannot restart it.
+        retriesLeft = 0
+        handler.removeCallbacksAndMessages(null)
         recognizer?.cancel()
         setListening(false)
     }
 
-    fun destroy() = recognizer?.destroy()
+    fun destroy() {
+        handler.removeCallbacksAndMessages(null)
+        recognizer?.destroy()
+    }
+
+    private fun buildIntent() = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+        putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+        putExtra(RecognizerIntent.EXTRA_LANGUAGE, "zh-TW")
+        putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
+    }
+
+    /** Restart listening after a short pause; the button keeps showing 「聆聽中…」 meanwhile. */
+    private fun scheduleRetry() {
+        handler.removeCallbacksAndMessages(null)
+        recognizer?.cancel()
+        handler.postDelayed({
+            if (listening) recognizer?.startListening(buildIntent())
+        }, VoiceRetryPolicy.RETRY_DELAY_MS)
+    }
 
     private fun setListening(value: Boolean) {
         if (listening == value) return

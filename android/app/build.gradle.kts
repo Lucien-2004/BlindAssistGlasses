@@ -6,6 +6,9 @@ plugins {
 
 // Google Maps Platform key lives in android/local.properties (never committed):
 //   MAPS_API_KEY=AIza...
+// Optional default address of the AI server (BlindAssistDevice); can also be set in the app
+// by long-pressing 問問題:
+//   AI_SERVER_URL=192.168.43.20
 val localProps = Properties().apply {
     val f = rootProject.file("local.properties")
     if (f.exists()) f.inputStream().use { load(it) }
@@ -27,6 +30,7 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         buildConfigField("String", "MAPS_API_KEY", "\"${localProps.getProperty("MAPS_API_KEY", "")}\"")
+        buildConfigField("String", "AI_SERVER_URL", "\"${localProps.getProperty("AI_SERVER_URL", "")}\"")
     }
 
     buildFeatures {

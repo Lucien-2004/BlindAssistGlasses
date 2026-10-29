@@ -5,6 +5,7 @@ import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.media.AudioManager
 import android.media.ToneGenerator
+import android.os.Build
 import android.os.Bundle
 import android.text.InputType
 import android.util.Log
@@ -165,6 +166,8 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
 
     private fun requiredPermissions(): List<String> {
         val perms = mutableListOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.ACCESS_FINE_LOCATION)
+        // Without it Android 17+ silently drops traffic to the glasses and the AI server (connections time out).
+        if (Build.VERSION.SDK_INT >= ANDROID_17) perms += PERMISSION_LOCAL_NETWORK
         when (sourceType) {
             SourceType.PHONE -> perms += Manifest.permission.CAMERA
             SourceType.WIFI -> {}
@@ -309,8 +312,12 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
             speaker.speak(getString(R.string.ask_no_frame), Speaker.Priority.URGENT)
             return
         }
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            permissionLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
+        val missing = buildList {
+            add(Manifest.permission.RECORD_AUDIO)
+            if (Build.VERSION.SDK_INT >= ANDROID_17) add(PERMISSION_LOCAL_NETWORK)
+        }.filter { ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED }
+        if (missing.isNotEmpty()) {
+            permissionLauncher.launch(missing.toTypedArray())
             return
         }
         if (voice.listening) voice.cancel()
@@ -434,5 +441,7 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
         private const val TAG = "ClearPath"
         private const val BEEP_LEAD_MS = 250L
         private const val MAX_UPLOAD_WIDTH = 640
+        private const val ANDROID_17 = 37
+        private const val PERMISSION_LOCAL_NETWORK = "android.permission.ACCESS_LOCAL_NETWORK"
     }
 }

@@ -8,9 +8,9 @@ import android.media.MediaRecorder
 /**
  * Records one spoken question from the phone microphone as 16 kHz mono WAV and stops by itself
  * when the user finishes talking (see [SpeechEndDetector]). [stop] ends it early.
- * The result is delivered on the recorder's own thread.
+ * The result is delivered on the recorder's own thread, to the callback given to that [start].
  */
-class QuestionRecorder(private val onResult: (Result) -> Unit) {
+class QuestionRecorder {
 
     sealed interface Result {
         class Speech(val wav: ByteArray, val durationMs: Int) : Result
@@ -24,12 +24,15 @@ class QuestionRecorder(private val onResult: (Result) -> Unit) {
 
     val isRecording: Boolean get() = thread?.isAlive == true
 
-    /** Caller must hold the RECORD_AUDIO permission. */
-    fun start() {
+    /**
+     * Caller must hold the RECORD_AUDIO permission. Each recording reports to its own [onResult],
+     * so a late result can always be told apart from the next question's.
+     */
+    fun start(onResult: (Result) -> Unit) {
         if (isRecording) return
         stopRequested = false
         cancelled = false
-        thread = Thread(::record, "question-recorder").also { it.start() }
+        thread = Thread({ record(onResult) }, "question-recorder").also { it.start() }
     }
 
     /** Ends recording now and sends what was said. */
@@ -43,14 +46,14 @@ class QuestionRecorder(private val onResult: (Result) -> Unit) {
         stopRequested = true
     }
 
-    private fun deliver(result: Result) {
+    private fun deliver(onResult: (Result) -> Unit, result: Result) {
         if (!cancelled) onResult(result)
     }
 
     @SuppressLint("MissingPermission")
-    private fun record() {
+    private fun record(onResult: (Result) -> Unit) {
         val minBuf = AudioRecord.getMinBufferSize(SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
-        if (minBuf <= 0) return deliver(Result.Failed(MSG_MIC))
+        if (minBuf <= 0) return deliver(onResult, Result.Failed(MSG_MIC))
         val audio = try {
             AudioRecord(
                 MediaRecorder.AudioSource.VOICE_RECOGNITION, SAMPLE_RATE,
@@ -58,11 +61,11 @@ class QuestionRecorder(private val onResult: (Result) -> Unit) {
                 maxOf(minBuf, FRAME_SAMPLES * 2 * 4),
             )
         } catch (e: Exception) {
-            return deliver(Result.Failed(MSG_MIC))
+            return deliver(onResult, Result.Failed(MSG_MIC))
         }
         if (audio.state != AudioRecord.STATE_INITIALIZED) {
             audio.release()
-            return deliver(Result.Failed(MSG_MIC))
+            return deliver(onResult, Result.Failed(MSG_MIC))
         }
 
         val detector = SpeechEndDetector(frameMs = FRAME_MS)
@@ -84,7 +87,7 @@ class QuestionRecorder(private val onResult: (Result) -> Unit) {
                 detector.feed(SpeechEndDetector.rms(frame, got))
             }
         } catch (e: Exception) {
-            return deliver(Result.Failed(MSG_MIC))
+            return deliver(onResult, Result.Failed(MSG_MIC))
         } finally {
             try { audio.stop() } catch (_: Exception) {}
             audio.release()
@@ -93,7 +96,7 @@ class QuestionRecorder(private val onResult: (Result) -> Unit) {
         val durationMs = total * 1000 / SAMPLE_RATE
         // Stopped by hand: send whatever was said, unless it was too short to be a question.
         val usable = if (stopRequested) durationMs >= MIN_MANUAL_MS else detector.heardSpeech
-        deliver(if (usable) Result.Speech(WavEncoder.encode(pcm, SAMPLE_RATE, total), durationMs) else Result.NoSpeech)
+        deliver(onResult, if (usable) Result.Speech(WavEncoder.encode(pcm, SAMPLE_RATE, total), durationMs) else Result.NoSpeech)
     }
 
     companion object {

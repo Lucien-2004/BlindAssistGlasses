@@ -68,6 +68,8 @@ class AiServerClient(
             conn.setFixedLengthStreamingMode(body.size)
             conn.connect()
             connected = true
+            // cancel() may have run before the connection existed, when disconnect() does nothing.
+            if (cancelled) throw AiServerException(MSG_FAILED, "cancelled")
             conn.outputStream.use { it.write(body) }
             val code = conn.responseCode
             if (code !in 200..299) {

@@ -75,8 +75,9 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
     private var asking = false
     private var askJob: Job? = null
     private var askClient: AiServerClient? = null
-    /** Bumped on cancel, so late results of an abandoned question are ignored. */
+    /** Bumped for every new question and on cancel, so late results of an abandoned question are ignored. */
     private var askGeneration = 0
+    private var pendingRecordingStart: Runnable? = null
 
     private val prefs by lazy { getSharedPreferences("clearpath", MODE_PRIVATE) }
     private var sourceType: SourceType
@@ -121,7 +122,7 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
             runOnUiThread { statusText.text = msg }
         }
         voice = VoiceCommandListener(this, this)
-        recorder = QuestionRecorder { result -> runOnUiThread { onQuestionRecorded(result) } }
+        recorder = QuestionRecorder()
         answerPlayer = AnswerPlayer(this)
         beeper = try { ToneGenerator(AudioManager.STREAM_MUSIC, 80) } catch (e: RuntimeException) { null }
         askButton = findViewById(R.id.askButton)
@@ -252,7 +253,9 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
     // --- Voice commands ---------------------------------------------------------------------------
 
     private fun startListening() {
-        if (recorder.isRecording) return  // the microphone is busy with a question
+        // The big button always wins: drop any question in progress (including its beep delay and a
+        // pending answer) so a question and a voice command never share the microphone.
+        if (asking) cancelQuestion()
         answerPlayer.stop()
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             permissionLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
@@ -316,10 +319,8 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
             askServerUrl()
             return
         }
-        if (latestFrame == null) {
-            speaker.speak(getString(R.string.ask_no_frame), Speaker.Priority.URGENT)
-            return
-        }
+        // Before the frame check: without the local network permission the glasses' frames never
+        // arrive, so asking for it is the only way out of "no frame".
         val missing = buildList {
             add(Manifest.permission.RECORD_AUDIO)
             if (Build.VERSION.SDK_INT >= ANDROID_17) add(PERMISSION_LOCAL_NETWORK)
@@ -328,31 +329,44 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
             permissionLauncher.launch(missing.toTypedArray())
             return
         }
+        if (latestFrame == null) {
+            speaker.speak(getString(R.string.ask_no_frame), Speaker.Priority.URGENT)
+            return
+        }
         if (voice.listening) voice.cancel()
         answerPlayer.stop()
+        val generation = ++askGeneration
         asking = true
         setQuietForMicrophone(true)
         askButton.setText(R.string.ask_recording)
         setStatus(getString(R.string.ask_recording_status))
         // The beep tells someone who cannot see the screen when to start talking.
         beeper?.startTone(ToneGenerator.TONE_PROP_BEEP, 150)
-        askButton.postDelayed({ if (asking && !recorder.isRecording) recorder.start() }, BEEP_LEAD_MS)
+        val start = Runnable {
+            pendingRecordingStart = null
+            if (generation == askGeneration && asking && !recorder.isRecording) {
+                recorder.start { result -> runOnUiThread { onQuestionRecorded(generation, result) } }
+            }
+        }
+        pendingRecordingStart = start
+        askButton.postDelayed(start, BEEP_LEAD_MS)
     }
 
-    private fun onQuestionRecorded(result: QuestionRecorder.Result) {
+    private fun onQuestionRecorded(generation: Int, result: QuestionRecorder.Result) {
+        // A recording that was cancelled after it finished, but before this ran, is dropped here.
+        if (generation != askGeneration || !asking) return
         setQuietForMicrophone(false)
         askButton.setText(R.string.ask)
         when (result) {
             QuestionRecorder.Result.NoSpeech -> finishAsk(getString(R.string.ask_no_speech))
             is QuestionRecorder.Result.Failed -> finishAsk(result.message)
-            is QuestionRecorder.Result.Speech -> sendQuestion(result.wav)
+            is QuestionRecorder.Result.Speech -> sendQuestion(generation, result.wav)
         }
     }
 
-    private fun sendQuestion(wav: ByteArray) {
+    private fun sendQuestion(generation: Int, wav: ByteArray) {
         val frame = latestFrame ?: return finishAsk(getString(R.string.ask_no_frame))
         val client = AiServerClient(aiServerUrl)
-        val generation = ++askGeneration
         askClient = client
         setStatus(getString(R.string.ask_thinking_status))
         speaker.speak(getString(R.string.ask_thinking))
@@ -410,6 +424,8 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
     /** Drops a question in progress, e.g. when the app goes to the background. */
     private fun cancelQuestion() {
         askGeneration++
+        pendingRecordingStart?.let { askButton.removeCallbacks(it) }
+        pendingRecordingStart = null
         askJob?.cancel()
         askJob = null
         askClient?.cancel()  // unblocks a request that is still waiting for the server

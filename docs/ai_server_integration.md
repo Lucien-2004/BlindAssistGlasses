@@ -30,6 +30,10 @@ When the user presses **「問問題」 (Ask)**, hears a beep, and speaks (e.g. 
 | 2 | `POST /api/recognize` | `audio/wav`: 16 kHz, mono, 16-bit PCM, 0.5–8 s | `200`, `audio/wav` (the spoken answer) |
 
 - Step 1 always runs right before step 2, so `/api/recognize` always has a fresh "last frame".
+- **Live frames for the web frontend:** whenever an AI server is set and the app is open, it also sends every new frame
+  to `POST /api/videoframe` (about 10 FPS, as `SharedProtocol/API.md` specifies), so `GET /api/image` shows a live view.
+  At most one upload is in flight (newer frames replace older ones instead of queueing); after a failure it waits 2 s;
+  failures are only logged, never spoken. See `ask/FrameForwarder.kt`.
 - The app plays the returned WAV with Android `MediaPlayer` (Piper's 22.05 kHz mono WAV works).
 - Recording stops automatically when the user stops talking (or after 7 s).
 

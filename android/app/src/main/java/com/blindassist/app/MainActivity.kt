@@ -7,6 +7,7 @@ import android.media.AudioManager
 import android.media.ToneGenerator
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.text.InputType
 import android.util.Log
 import android.view.View
@@ -24,6 +25,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import com.blindassist.app.ask.AiServerClient
 import com.blindassist.app.ask.AnswerPlayer
+import com.blindassist.app.ask.FrameForwarder
 import com.blindassist.app.ask.QuestionRecorder
 import com.blindassist.app.camera.Esp32StreamSource
 import com.blindassist.app.camera.FrameSource
@@ -45,6 +47,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 import kotlin.coroutines.cancellation.CancellationException
 
 class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommandListener.Callback {
@@ -78,6 +82,11 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
     /** Bumped for every new question and on cancel, so late results of an abandoned question are ignored. */
     private var askGeneration = 0
     private var pendingRecordingStart: Runnable? = null
+
+    // Keeps the AI server's last frame fresh so the team's web frontend shows a live view.
+    @Volatile private var frameForwarder: FrameForwarder<Bitmap>? = null
+    private var forwardClient: AiServerClient? = null
+    private var forwardExecutor: ExecutorService? = null
 
     private val prefs by lazy { getSharedPreferences("clearpath", MODE_PRIVATE) }
     private var sourceType: SourceType
@@ -142,6 +151,7 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
     override fun onStart() {
         super.onStart()
         ensurePermissionsAndStart()
+        startFrameForwarding()
     }
 
     private fun ensurePermissionsAndStart() {
@@ -157,6 +167,7 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
         voice.cancel()
         source?.stop()
         source = null
+        stopFrameForwarding()
         cancelQuestion()
     }
 
@@ -242,6 +253,7 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
 
     override fun onResult(frame: Bitmap, detections: List<Detection>, obstacles: List<Obstacle>, inferenceMs: Long) {
         latestFrame = frame
+        frameForwarder?.offer(frame)
         overlay.update(frame, obstacles)
         perfText.post { perfText.text = "YOLO $inferenceMs ms" }
     }
@@ -465,10 +477,43 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
             .setPositiveButton(android.R.string.ok) { _, _ ->
                 aiServerUrl = input.text.toString().trim()
                 val url = AiServerClient.normalizeBaseUrl(aiServerUrl)
+                if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) startFrameForwarding()
                 setStatus(if (url.isEmpty()) getString(R.string.ai_server_cleared) else getString(R.string.ai_server_set, url))
             }
             .setNegativeButton(android.R.string.cancel, null)
             .show()
+    }
+
+    // --- Live frames for the web frontend --------------------------------------------------------
+
+    /**
+     * While an AI server is set, upload each new frame to /api/videoframe (about 10 FPS, see
+     * [FrameForwarder]). Runs only while the app is visible, like the camera itself.
+     */
+    private fun startFrameForwarding() {
+        stopFrameForwarding()
+        val url = AiServerClient.normalizeBaseUrl(aiServerUrl)
+        if (url.isEmpty()) return
+        // Storing a frame is instant on the server; don't wait the 90 s a question may take.
+        val client = AiServerClient(url, readTimeoutMs = FORWARD_READ_TIMEOUT_MS)
+        val executor = Executors.newSingleThreadExecutor()
+        forwardClient = client
+        forwardExecutor = executor
+        frameForwarder = FrameForwarder(
+            encode = { it.toJpeg() },
+            upload = client::sendFrame,
+            executor = executor,
+            nowMs = SystemClock::elapsedRealtime,
+            onError = { Log.d(TAG, "Live frame upload failed: ${it.message}") },
+        )
+    }
+
+    private fun stopFrameForwarding() {
+        frameForwarder = null
+        forwardClient?.cancel()
+        forwardClient = null
+        forwardExecutor?.shutdownNow()
+        forwardExecutor = null
     }
 
     /** JPEG for the AI server, at most [MAX_UPLOAD_WIDTH] wide (the glasses send 320×240 anyway). */
@@ -489,6 +534,7 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
         private const val BEEP_LEAD_MS = 250L
         private const val MAX_UPLOAD_WIDTH = 640
         private const val STILL_THINKING_EVERY_MS = 10_000L
+        private const val FORWARD_READ_TIMEOUT_MS = 3_000
         private const val ANDROID_17 = 37
         private const val PERMISSION_LOCAL_NETWORK = "android.permission.ACCESS_LOCAL_NETWORK"
     }

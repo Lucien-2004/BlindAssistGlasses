@@ -420,6 +420,8 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
         val client = AiServerClient(aiServerUrl)
         askClient = client
         setStatus(getString(R.string.ask_thinking_status))
+        // From here until the answer has played, only urgent obstacle warnings interrupt.
+        monitor.urgentOnly = true
         speaker.speak(getString(R.string.ask_thinking))
         askJob = lifecycleScope.launch {
             // Silence while the model works sounds like a hang to someone who cannot see the screen.
@@ -450,6 +452,7 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
             if (generation != askGeneration || !asking) return@launch
             if (!lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
                 asking = false
+                monitor.urgentOnly = false
                 return@launch
             }
             setStatus(getString(R.string.ask_answering))
@@ -458,6 +461,7 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
             val started = answerPlayer.play(answer) {
                 if (generation == askGeneration) {
                     speaker.suppressed = false
+                    monitor.urgentOnly = false
                     asking = false
                     setStatus(getString(R.string.ask_done))
                 }
@@ -468,6 +472,7 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
 
     private fun finishAsk(message: String) {
         asking = false
+        monitor.urgentOnly = false
         setStatus(message)
         speaker.speak(message)
     }
@@ -483,6 +488,7 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
         askClient = null
         recorder.cancel()
         answerPlayer.stop()
+        monitor.urgentOnly = false
         if (asking) {
             asking = false
             setQuietForMicrophone(false)
@@ -621,7 +627,7 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
         private const val TAG = "ClearPath"
         private const val BEEP_LEAD_MS = 250L
         private const val MAX_UPLOAD_WIDTH = 640
-        private const val STILL_THINKING_EVERY_MS = 10_000L
+        private const val STILL_THINKING_EVERY_MS = 5_000L
         private const val FORWARD_READ_TIMEOUT_MS = 3_000
         private const val LIVE_WIDTH = 320
         private const val LIVE_JPEG_QUALITY = 70

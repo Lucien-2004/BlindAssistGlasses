@@ -43,6 +43,12 @@ class ObstacleMonitor(
     /** Warnings stay quiet while this is true (e.g. while the user is speaking a command). */
     @Volatile var paused = false
 
+    /**
+     * While true (e.g. waiting for the AI's answer) only urgent warnings (closer than 1 m) are
+     * spoken, so the user is not talked over but still hears 「請停下」.
+     */
+    @Volatile var urgentOnly = false
+
     override fun onFrame(frame: Bitmap) {
         pending.set(frame)
         schedule()
@@ -107,7 +113,8 @@ class ObstacleMonitor(
         recent.update(obstacles, now())
         if (!paused) {
             announcer.evaluate(obstacles, now())?.let {
-                speaker.speak(it.text, if (it.urgent) Speaker.Priority.URGENT else Speaker.Priority.LOW)
+                if (it.urgent) speaker.speak(it.text, Speaker.Priority.URGENT)
+                else if (!urgentOnly) speaker.speak(it.text, Speaker.Priority.LOW)
             }
         }
         return obstacles

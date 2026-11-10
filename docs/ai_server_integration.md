@@ -47,7 +47,7 @@ When the user presses **「問問題」 (Ask)**, hears a beep, and speaks (e.g. 
 | Read timeout | 90 s (the first question after server start also loads the models) |
 | User cancels | the app closes the HTTP connection; the server may log a broken pipe, which is harmless |
 
-While waiting, the app says 「還在分析，請稍等」 ("still analysing") every 10 s.
+While waiting, the app says 「還在分析，請稍等」 ("still analysing") every 5 s, and only urgent obstacle warnings (closer than 1 m) interrupt until the answer has played.
 
 ### Error handling
 

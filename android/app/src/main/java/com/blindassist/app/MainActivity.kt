@@ -1,12 +1,15 @@
 package com.blindassist.app
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.location.Location
 import android.media.AudioManager
 import android.media.ToneGenerator
 import android.os.Build
 import android.os.Bundle
+import android.os.Looper
 import android.os.SystemClock
 import android.text.InputType
 import android.util.Log
@@ -26,6 +29,7 @@ import androidx.lifecycle.lifecycleScope
 import com.blindassist.app.ask.AiServerClient
 import com.blindassist.app.ask.AnswerPlayer
 import com.blindassist.app.ask.FrameForwarder
+import com.blindassist.app.ask.UploadGate
 import com.blindassist.app.ask.QuestionRecorder
 import com.blindassist.app.camera.Esp32StreamSource
 import com.blindassist.app.camera.FrameSource
@@ -41,6 +45,11 @@ import com.blindassist.app.speech.CommandParser
 import com.blindassist.app.speech.Speaker
 import com.blindassist.app.speech.VoiceCommandListener
 import com.blindassist.app.ui.DetectionOverlayView
+import com.google.android.gms.location.LocationCallback
+import com.google.android.gms.location.LocationRequest
+import com.google.android.gms.location.LocationResult
+import com.google.android.gms.location.LocationServices
+import com.google.android.gms.location.Priority
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -85,6 +94,14 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
 
     // Keeps the AI server's last frame fresh so the team's web frontend shows a live view.
     @Volatile private var frameForwarder: FrameForwarder<Bitmap>? = null
+    // Same idea for the phone's GPS position (the glasses have no GPS).
+    @Volatile private var locationForwarder: FrameForwarder<Location>? = null
+    private val fusedLocation by lazy { LocationServices.getFusedLocationProviderClient(this) }
+    private val locationCallback = object : LocationCallback() {
+        override fun onLocationResult(result: LocationResult) {
+            result.lastLocation?.let { locationForwarder?.offer(it) }
+        }
+    }
     private var forwardClient: AiServerClient? = null
     private var forwardExecutor: ExecutorService? = null
 
@@ -506,10 +523,39 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
             nowMs = SystemClock::elapsedRealtime,
             onError = { Log.d(TAG, "Live frame upload failed: ${it.message}") },
         )
+        startLocationUpload(client, executor)
+    }
+
+    /** Sends the phone's GPS position to /api/location about every [LOCATION_EVERY_MS]. */
+    @SuppressLint("MissingPermission") // checked just below; requested at startup
+    private fun startLocationUpload(client: AiServerClient, executor: java.util.concurrent.Executor) {
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) !=
+            PackageManager.PERMISSION_GRANTED
+        ) return
+        locationForwarder = FrameForwarder(
+            encode = { AiServerClient.locationJson(it.latitude, it.longitude).toByteArray() },
+            upload = { client.sendLocationJson(it) },
+            executor = executor,
+            nowMs = SystemClock::elapsedRealtime,
+            // A fix can arrive slightly early; 2.5 s keeps the pace near one every 3 s.
+            gate = UploadGate(minIntervalMs = LOCATION_MIN_INTERVAL_MS),
+            onError = { Log.d(TAG, "Location upload failed: ${it.message}") },
+        )
+        val request = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, LOCATION_EVERY_MS)
+            .setMinUpdateIntervalMillis(LOCATION_MIN_INTERVAL_MS)
+            .build()
+        try {
+            fusedLocation.requestLocationUpdates(request, locationCallback, Looper.getMainLooper())
+        } catch (e: SecurityException) {
+            Log.w(TAG, "No location permission; location upload disabled", e)
+            locationForwarder = null
+        }
     }
 
     private fun stopFrameForwarding() {
         frameForwarder = null
+        locationForwarder = null
+        fusedLocation.removeLocationUpdates(locationCallback)
         forwardClient?.cancel()
         forwardClient = null
         forwardExecutor?.shutdownNow()
@@ -535,6 +581,8 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
         private const val MAX_UPLOAD_WIDTH = 640
         private const val STILL_THINKING_EVERY_MS = 10_000L
         private const val FORWARD_READ_TIMEOUT_MS = 3_000
+        private const val LOCATION_EVERY_MS = 3_000L
+        private const val LOCATION_MIN_INTERVAL_MS = 2_500L
         private const val ANDROID_17 = 37
         private const val PERMISSION_LOCAL_NETWORK = "android.permission.ACCESS_LOCAL_NETWORK"
     }

@@ -107,6 +107,25 @@ class AskLogicTest {
     }
 
     @Test
+    fun locationBodyMatchesTheUnifiedServerApi() {
+        assertEquals(
+            "{\"latitude\":24.9907820,\"longitude\":121.3465250,\"source\":\"android-app\"}",
+            AiServerClient.locationJson(24.990782, 121.346525),
+        )
+        // Decimal point, never a comma, whatever the phone's language.
+        val saved = java.util.Locale.getDefault()
+        try {
+            java.util.Locale.setDefault(java.util.Locale.GERMANY)
+            assertEquals(
+                "{\"latitude\":-1.5000000,\"longitude\":2.2500000,\"source\":\"android-app\"}",
+                AiServerClient.locationJson(-1.5, 2.25),
+            )
+        } finally {
+            java.util.Locale.setDefault(saved)
+        }
+    }
+
+    @Test
     fun serverErrorsBecomeSpokenMessages() {
         assertEquals(
             AiServerClient.MSG_NO_FRAME,

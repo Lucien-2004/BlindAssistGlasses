@@ -7,6 +7,7 @@ import java.net.NoRouteToHostException
 import java.net.SocketTimeoutException
 import java.net.URL
 import java.net.UnknownHostException
+import java.util.Locale
 
 /**
  * Talks to the AI server in the BlindAssistDevice repo (AiServer/test.py, port 8765), using its
@@ -39,6 +40,19 @@ class AiServerClient(
 
     fun sendFrame(jpeg: ByteArray) {
         post("/api/videoframe", "image/jpeg", jpeg)
+    }
+
+    /**
+     * Reports the phone's GPS position for the family dashboard: POST /api/location in the
+     * BlindAssistDevice unified server (the glasses have no GPS, so the phone sends it).
+     */
+    fun sendLocation(latitude: Double, longitude: Double) {
+        sendLocationJson(locationJson(latitude, longitude).toByteArray())
+    }
+
+    /** Same as [sendLocation], with a body already built by [locationJson]. */
+    fun sendLocationJson(body: ByteArray) {
+        post("/api/location", "application/json", body)
     }
 
     /** Sends the recorded question; returns the spoken answer as WAV bytes. */
@@ -121,6 +135,15 @@ class AiServerClient(
             }
             return s
         }
+
+        /** Body for POST /api/location; field names follow the unified server's SharedProtocol/API.md. */
+        fun locationJson(latitude: Double, longitude: Double): String =
+            String.format(
+                Locale.US,
+                "{\"latitude\":%.7f,\"longitude\":%.7f,\"source\":\"android-app\"}",
+                latitude,
+                longitude,
+            )
 
         /** Maps the server's error responses (see AiServer/test.py) to something worth saying aloud. */
         fun messageForStatus(code: Int, body: String): String = when {

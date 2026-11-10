@@ -31,7 +31,8 @@ When the user presses **「問問題」 (Ask)**, hears a beep, and speaks (e.g. 
 
 - Step 1 always runs right before step 2, so `/api/recognize` always has a fresh "last frame".
 - **Frames for the web frontend:** whenever an AI server is set and the app is open, it also sends the newest frame
-  to `POST /api/videoframe` every 3 s, so `GET /api/image` shows what the user is facing, and the phone's GPS
+  to `POST /api/videoframe` as frames arrive (up to 30 per second, scaled to 320 px wide; the glasses give ~10),
+  so `GET /api/image` shows a live view, and the phone's GPS
   position to `POST /api/location` every 3 s (`{"latitude", "longitude", "source": "android-app"}`); the glasses have no GPS.
   At most one upload is in flight (newer frames replace older ones instead of queueing); after a failure it waits 2 s;
   failures are only logged, never spoken. See `ask/FrameForwarder.kt`.

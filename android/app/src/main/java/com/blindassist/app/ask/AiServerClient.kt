@@ -3,7 +3,9 @@ package com.blindassist.app.ask
 import java.io.IOException
 import java.net.ConnectException
 import java.net.HttpURLConnection
+import java.net.InetSocketAddress
 import java.net.NoRouteToHostException
+import java.net.Socket
 import java.net.SocketTimeoutException
 import java.net.URL
 import java.net.UnknownHostException
@@ -41,6 +43,48 @@ class AiServerClient(
 
     fun sendFrame(jpeg: ByteArray) {
         post("/api/videoframe", "image/jpeg", jpeg)
+    }
+
+    /**
+     * Same as [sendFrame], for the live view (up to 30 a second). HttpURLConnection sends the headers
+     * and the body as separate packets, and with Nagle's algorithm plus the server's delayed ACK
+     * every upload then stalls ~40 ms (measured: 44 ms each vs. <1 ms server time), capping the
+     * live view near 15 FPS. Here the request goes out in one write with TCP_NODELAY.
+     * Plain http only; anything else falls back to [sendFrame].
+     */
+    fun sendLiveFrame(jpeg: ByteArray) {
+        val url = try { URL("$baseUrl/api/videoframe") } catch (e: Exception) {
+            throw AiServerException(MSG_BAD_URL, "bad url $baseUrl", e)
+        }
+        if (!url.protocol.equals("http", ignoreCase = true)) return sendFrame(jpeg)
+        val port = if (url.port == -1) 80 else url.port
+        val head = ("POST ${url.path} HTTP/1.1\r\n" +
+            "Host: ${url.host}:$port\r\n" +
+            "Content-Type: image/jpeg\r\n" +
+            "Content-Length: ${jpeg.size}\r\n" +
+            "Connection: close\r\n\r\n").toByteArray(Charsets.US_ASCII)
+        try {
+            Socket().use { socket ->
+                socket.tcpNoDelay = true
+                socket.soTimeout = readTimeoutMs
+                socket.connect(InetSocketAddress(url.host, port), connectTimeoutMs)
+                val out = socket.getOutputStream()
+                out.write(head + jpeg)
+                out.flush()
+                val response = socket.getInputStream().readBytes()   // server closes when done
+                val statusLine = String(response, Charsets.ISO_8859_1).substringBefore("\r\n")
+                val code = statusLine.split(' ').getOrNull(1)?.toIntOrNull()
+                    ?: throw AiServerException(MSG_FAILED, "bad response: $statusLine")
+                if (code !in 200..299) {
+                    val body = String(response, Charsets.UTF_8).substringAfter("\r\n\r\n", "")
+                    throw AiServerException(messageForStatus(code, body), "HTTP $code /api/videoframe: $body")
+                }
+            }
+        } catch (e: AiServerException) {
+            throw e
+        } catch (e: IOException) {
+            throw AiServerException(MSG_UNREACHABLE, "live frame: ${e.message}", e)
+        }
     }
 
     /**

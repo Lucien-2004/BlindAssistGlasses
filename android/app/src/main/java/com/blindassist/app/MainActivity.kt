@@ -32,6 +32,7 @@ import com.blindassist.app.ask.FrameForwarder
 import com.blindassist.app.ask.UploadGate
 import com.blindassist.app.ask.QuestionRecorder
 import com.blindassist.app.camera.Esp32StreamSource
+import com.blindassist.app.camera.FrameSink
 import com.blindassist.app.camera.FrameSource
 import com.blindassist.app.camera.PhoneCameraSource
 import com.blindassist.app.detect.Detection
@@ -104,6 +105,7 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
     }
     private var forwardClient: AiServerClient? = null
     private var forwardExecutor: ExecutorService? = null
+    private var locationExecutor: ExecutorService? = null
 
     private val prefs by lazy { getSharedPreferences("clearpath", MODE_PRIVATE) }
     private var sourceType: SourceType
@@ -222,7 +224,20 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
         source = when (type) {
             SourceType.PHONE -> PhoneCameraSource(this, this, previewView)
             SourceType.WIFI -> Esp32StreamSource.wifi(this, wifiHost)
-        }.also { it.start(monitor) }
+        }.also { it.start(liveUploadingSink()) }
+    }
+
+    /**
+     * Passes frames to the obstacle monitor, and uploads each one as it arrives — before YOLO, so
+     * the live view is not limited to the detector's speed (~100 ms per frame).
+     */
+    private fun liveUploadingSink() = object : FrameSink {
+        override fun onFrame(frame: Bitmap) {
+            frameForwarder?.offer(frame)
+            monitor.onFrame(frame)
+        }
+        override fun onUltrasonic(distancesCm: IntArray) = monitor.onUltrasonic(distancesCm)
+        override fun onStatus(message: String) = monitor.onStatus(message)
     }
 
     private fun chooseSource() {
@@ -270,7 +285,6 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
 
     override fun onResult(frame: Bitmap, detections: List<Detection>, obstacles: List<Obstacle>, inferenceMs: Long) {
         latestFrame = frame
-        frameForwarder?.offer(frame)
         overlay.update(frame, obstacles)
         perfText.post { perfText.text = "YOLO $inferenceMs ms" }
     }
@@ -504,8 +518,9 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
     // --- Live frames for the web frontend --------------------------------------------------------
 
     /**
-     * While an AI server is set, upload the newest frame to /api/videoframe every 3 s (see
-     * [FrameForwarder]). Runs only while the app is visible, like the camera itself.
+     * While an AI server is set, upload frames to /api/videoframe as they arrive, up to 30 per
+     * second (see [FrameForwarder]), and the GPS position every 3 s. Runs only while the app is
+     * visible, like the camera itself.
      */
     private fun startFrameForwarding() {
         stopFrameForwarding()
@@ -517,21 +532,24 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
         forwardClient = client
         forwardExecutor = executor
         frameForwarder = FrameForwarder(
-            encode = { it.toJpeg() },
-            upload = client::sendFrame,
+            encode = { it.toLiveJpeg() },
+            upload = client::sendLiveFrame,
             executor = executor,
             nowMs = SystemClock::elapsedRealtime,
             onError = { Log.d(TAG, "Live frame upload failed: ${it.message}") },
         )
-        startLocationUpload(client, executor)
+        startLocationUpload(client)
     }
 
     /** Sends the phone's GPS position to /api/location about every [LOCATION_EVERY_MS]. */
     @SuppressLint("MissingPermission") // checked just below; requested at startup
-    private fun startLocationUpload(client: AiServerClient, executor: java.util.concurrent.Executor) {
+    private fun startLocationUpload(client: AiServerClient) {
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) !=
             PackageManager.PERMISSION_GRANTED
         ) return
+        // Its own thread, so a burst of frame uploads never delays the position.
+        val executor = Executors.newSingleThreadExecutor()
+        locationExecutor = executor
         locationForwarder = FrameForwarder(
             encode = { AiServerClient.locationJson(it.latitude, it.longitude).toByteArray() },
             upload = { client.sendLocationJson(it) },
@@ -560,6 +578,24 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
         forwardClient = null
         forwardExecutor?.shutdownNow()
         forwardExecutor = null
+        locationExecutor?.shutdownNow()
+        locationExecutor = null
+    }
+
+    /**
+     * Smaller JPEG for the live view: at most [LIVE_WIDTH] wide (the glasses' own 320×240), so 30
+     * frames a second stay light on the hotspot. 問問題 keeps the sharper [toJpeg].
+     */
+    private fun Bitmap.toLiveJpeg(): ByteArray {
+        val scaled = if (width > LIVE_WIDTH) {
+            Bitmap.createScaledBitmap(this, LIVE_WIDTH, height * LIVE_WIDTH / width, true)
+        } else {
+            this
+        }
+        val out = ByteArrayOutputStream()
+        scaled.compress(Bitmap.CompressFormat.JPEG, LIVE_JPEG_QUALITY, out)
+        if (scaled !== this) scaled.recycle()
+        return out.toByteArray()
     }
 
     /** JPEG for the AI server, at most [MAX_UPLOAD_WIDTH] wide (the glasses send 320×240 anyway). */
@@ -581,6 +617,8 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
         private const val MAX_UPLOAD_WIDTH = 640
         private const val STILL_THINKING_EVERY_MS = 10_000L
         private const val FORWARD_READ_TIMEOUT_MS = 3_000
+        private const val LIVE_WIDTH = 320
+        private const val LIVE_JPEG_QUALITY = 70
         private const val LOCATION_EVERY_MS = 3_000L
         private const val LOCATION_MIN_INTERVAL_MS = 2_500L
         private const val ANDROID_17 = 37

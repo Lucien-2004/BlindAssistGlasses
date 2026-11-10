@@ -35,17 +35,20 @@ class UploadGate(
 
     companion object {
         /**
-         * One upload every 3 s (team decision, 2026-11-10): enough for the family dashboard to follow
-         * along, and light on the hotspot and battery. 問問題 always sends its own fresh frame.
+         * Up to 30 frames per second (team decision, 2026-11-10), matching the dashboard's 30 FPS
+         * polling. The glasses only produce ~10 FPS, so with them every frame goes through; the
+         * phone camera is capped near 30. 30 ms, not 33: a 30 FPS camera delivers frames ~33 ms
+         * apart with jitter, and a 33 ms gate would drop every other one.
+         * Being busy with the previous upload still drops frames.
          */
-        const val MIN_INTERVAL_MS = 3_000L
+        const val MIN_INTERVAL_MS = 30L
         const val RETRY_AFTER_FAILURE_MS = 2_000L
     }
 }
 
 /**
  * Keeps the AI server's "last frame" fresh (POST /api/videoframe) while a server is configured, so the
- * team's web frontend, which polls GET /api/image, shows what the user is facing (one frame every
+ * team's web frontend, which polls GET /api/image, shows a live view (at most one frame every
  * [UploadGate.MIN_INTERVAL_MS]). 問問題 still sends its own frame right before the question.
  * Generic, so the same rules also drive the location upload.
  *

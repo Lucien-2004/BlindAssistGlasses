@@ -15,23 +15,54 @@ class FrameForwarderTest {
     // --- UploadGate -----------------------------------------------------------------------------
 
     @Test
-    fun defaultIsOneUploadEveryThreeSeconds() {
-        assertEquals(3_000L, UploadGate.MIN_INTERVAL_MS)
+    fun defaultIsAboutThirtyFps() {
+        assertEquals(30L, UploadGate.MIN_INTERVAL_MS)
     }
 
     @Test
-    fun glassesAtTenFpsSendOneFrameEveryThreeSeconds() {
+    fun aThirtyFpsCameraWithJitterIsNotHalved() {
         val gate = UploadGate()
         var sent = 0
-        // 10 s of glasses frames, ~99 ms apart; each upload finishes quickly.
-        for (i in 0 until 101) {
+        // 30 FPS for one second, frames 32–34 ms apart.
+        var t = 0L
+        for (i in 0 until 30) {
+            if (gate.tryStart(t)) {
+                sent++
+                gate.finish(t + 5, success = true)
+            }
+            t += if (i % 2 == 0) 32 else 34
+        }
+        assertEquals(30, sent)
+    }
+
+    @Test
+    fun everyGlassesFrameGoesThroughAtTenFps() {
+        val gate = UploadGate()
+        var sent = 0
+        // 2 s of glasses frames, ~99 ms apart; each upload finishes quickly.
+        for (i in 0 until 20) {
             val t = i * 99L
             if (gate.tryStart(t)) {
                 sent++
                 gate.finish(t + 20, success = true)
             }
         }
-        assertEquals(4, sent)   // ~0 s, ~3 s, ~6 s, ~9 s
+        assertEquals(20, sent)
+    }
+
+    @Test
+    fun fastCameraIsCappedNearThirtyFps() {
+        val gate = UploadGate()
+        var sent = 0
+        // A 60 FPS camera for one second.
+        for (i in 0 until 60) {
+            val t = i * 1000L / 60
+            if (gate.tryStart(t)) {
+                sent++
+                gate.finish(t + 5, success = true)
+            }
+        }
+        assertTrue("sent $sent", sent in 28..31)
     }
 
     @Test

@@ -8,7 +8,7 @@ import java.util.concurrent.RejectedExecutionException
  *
  * - At most one upload in flight: frames that arrive meanwhile are dropped, because only the newest
  *   frame matters and queued uploads would make the live view lag further and further behind.
- * - At least [minIntervalMs] between upload starts, so a fast phone camera cannot exceed ~10 FPS.
+ * - At least [minIntervalMs] between upload starts.
  * - After a failure, wait [retryAfterFailureMs] so an unreachable server is not hammered.
  */
 class UploadGate(
@@ -35,18 +35,19 @@ class UploadGate(
 
     companion object {
         /**
-         * The glasses send about 10 FPS (~99 ms apart, with jitter). 90 ms lets every glasses frame
-         * through while still capping the phone camera at ~11 FPS.
+         * One upload every 3 s (team decision, 2026-11-10): enough for the family dashboard to follow
+         * along, and light on the hotspot and battery. 問問題 always sends its own fresh frame.
          */
-        const val MIN_INTERVAL_MS = 90L
+        const val MIN_INTERVAL_MS = 3_000L
         const val RETRY_AFTER_FAILURE_MS = 2_000L
     }
 }
 
 /**
  * Keeps the AI server's "last frame" fresh (POST /api/videoframe) while a server is configured, so the
- * team's web frontend, which polls GET /api/image, shows a live view. SharedProtocol/API.md in the
- * BlindAssistDevice repo specifies 10 FPS. 問問題 still sends its own frame right before the question.
+ * team's web frontend, which polls GET /api/image, shows what the user is facing (one frame every
+ * [UploadGate.MIN_INTERVAL_MS]). 問問題 still sends its own frame right before the question.
+ * Generic, so the same rules also drive the location upload.
  *
  * Silent by design: it runs in the background without the user asking, so failures are only reported
  * to [onError] (logged), never spoken.

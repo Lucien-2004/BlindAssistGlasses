@@ -56,8 +56,8 @@ speech/   TTS、語音指令辨識與解析
 API 不需修改：App 先把當下畫面送到 `POST /api/videoframe`（image/jpeg），再把錄音送到 `POST /api/recognize`（audio/wav，16 kHz），
 伺服器以 Whisper 轉文字、Gemma 看畫面回答、Piper 轉語音，回傳 audio/wav 由手機播放。
 
-設定了 AI 伺服器時，App 開著就會把每張新畫面持續送到 `POST /api/videoframe`（約 10 FPS，照 BlindAssistDevice 的 `SharedProtocol/API.md`），
-讓網頁前端用 `GET /api/image` 看到即時畫面。同時只送一張，上一張還沒送完就跳過；失敗時等 2 秒再試，只記錄不播報（`ask/FrameForwarder.kt`）。
+設定了 AI 伺服器時，App 開著就會每 3 秒把最新畫面送到 `POST /api/videoframe`，
+讓網頁前端用 `GET /api/image` 看到使用者面前的畫面。同時只送一張，上一張還沒送完就跳過；失敗時等 2 秒再試，只記錄不播報（`ask/FrameForwarder.kt`）。
 
 1. 筆電和手機連同一個網路（例如都連手機熱點）。
 2. 筆電啟動伺服器：

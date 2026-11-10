@@ -487,7 +487,7 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
     // --- Live frames for the web frontend --------------------------------------------------------
 
     /**
-     * While an AI server is set, upload each new frame to /api/videoframe (about 10 FPS, see
+     * While an AI server is set, upload the newest frame to /api/videoframe every 3 s (see
      * [FrameForwarder]). Runs only while the app is visible, like the camera itself.
      */
     private fun startFrameForwarding() {

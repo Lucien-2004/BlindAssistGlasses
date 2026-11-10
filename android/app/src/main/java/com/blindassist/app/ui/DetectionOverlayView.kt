@@ -8,7 +8,6 @@ import android.graphics.Paint
 import android.graphics.RectF
 import android.util.AttributeSet
 import android.view.View
-import com.blindassist.app.guide.ObstacleAnnouncer
 import com.blindassist.app.guide.Obstacle
 
 /**
@@ -75,21 +74,14 @@ class DetectionOverlayView @JvmOverloads constructor(
 
         for (o in obstacles) {
             val b = o.box ?: continue
-            val color = when {
-                o.distanceM != null && o.distanceM < 1.0f -> Color.rgb(239, 68, 68)
-                o.distanceM != null && o.distanceM < 2.5f -> Color.rgb(245, 158, 11)
-                else -> Color.rgb(34, 197, 94)
-            }
+            val color = ObstacleStyle.colorFor(o.distanceM)
             boxPaint.color = color
             labelBg.color = color
             val l = ox + b.left * w
             val t = oy + b.top * h
             canvas.drawRect(l, t, ox + b.right * w, oy + b.bottom * h, boxPaint)
 
-            val label = buildString {
-                append(o.label ?: "障礙物")
-                o.distanceM?.let { append(" ").append(ObstacleAnnouncer.formatDistance(it)).append("m") }
-            }
+            val label = ObstacleStyle.labelFor(o)
             val tw = textPaint.measureText(label)
             val th = textPaint.textSize
             val ty = if (t - th - 6 * dp < oy) t else t - th - 6 * dp

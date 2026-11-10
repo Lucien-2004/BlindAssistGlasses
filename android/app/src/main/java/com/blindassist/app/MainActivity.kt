@@ -46,6 +46,7 @@ import com.blindassist.app.speech.CommandParser
 import com.blindassist.app.speech.Speaker
 import com.blindassist.app.speech.VoiceCommandListener
 import com.blindassist.app.ui.DetectionOverlayView
+import com.blindassist.app.ui.LiveFrameAnnotator
 import com.google.android.gms.location.LocationCallback
 import com.google.android.gms.location.LocationRequest
 import com.google.android.gms.location.LocationResult
@@ -95,6 +96,9 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
 
     // Keeps the AI server's last frame fresh so the team's web frontend shows a live view.
     @Volatile private var frameForwarder: FrameForwarder<Bitmap>? = null
+    // Latest YOLO result, drawn into the live frames so the dashboard shows the same boxes.
+    @Volatile private var liveObstacles: List<Obstacle> = emptyList()
+    @Volatile private var liveObstaclesAt = 0L
     // Same idea for the phone's GPS position (the glasses have no GPS).
     @Volatile private var locationForwarder: FrameForwarder<Location>? = null
     private val fusedLocation by lazy { LocationServices.getFusedLocationProviderClient(this) }
@@ -285,6 +289,8 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
 
     override fun onResult(frame: Bitmap, detections: List<Detection>, obstacles: List<Obstacle>, inferenceMs: Long) {
         latestFrame = frame
+        liveObstacles = obstacles
+        liveObstaclesAt = SystemClock.elapsedRealtime()
         overlay.update(frame, obstacles)
         perfText.post { perfText.text = "YOLO $inferenceMs ms" }
     }
@@ -584,17 +590,17 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
 
     /**
      * Smaller JPEG for the live view: at most [LIVE_WIDTH] wide (the glasses' own 320×240), so 30
-     * frames a second stay light on the hotspot. 問問題 keeps the sharper [toJpeg].
+     * frames a second stay light on the hotspot, with the latest obstacle boxes drawn in. Frames
+     * go out before YOLO, so the boxes are from the previous detection (~0.1–0.2 s old), the same
+     * lag as the on-screen overlay. Boxes older than [LIVE_BOXES_MAX_AGE_MS] are left out.
+     * 問問題 keeps the sharper, box-free [toJpeg].
      */
     private fun Bitmap.toLiveJpeg(): ByteArray {
-        val scaled = if (width > LIVE_WIDTH) {
-            Bitmap.createScaledBitmap(this, LIVE_WIDTH, height * LIVE_WIDTH / width, true)
-        } else {
-            this
-        }
+        val fresh = SystemClock.elapsedRealtime() - liveObstaclesAt <= LIVE_BOXES_MAX_AGE_MS
+        val annotated = LiveFrameAnnotator.annotate(this, if (fresh) liveObstacles else emptyList(), LIVE_WIDTH)
         val out = ByteArrayOutputStream()
-        scaled.compress(Bitmap.CompressFormat.JPEG, LIVE_JPEG_QUALITY, out)
-        if (scaled !== this) scaled.recycle()
+        annotated.compress(Bitmap.CompressFormat.JPEG, LIVE_JPEG_QUALITY, out)
+        annotated.recycle()
         return out.toByteArray()
     }
 
@@ -619,6 +625,7 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
         private const val FORWARD_READ_TIMEOUT_MS = 3_000
         private const val LIVE_WIDTH = 320
         private const val LIVE_JPEG_QUALITY = 70
+        private const val LIVE_BOXES_MAX_AGE_MS = 1_000L
         private const val LOCATION_EVERY_MS = 3_000L
         private const val LOCATION_MIN_INTERVAL_MS = 2_500L
         private const val ANDROID_17 = 37

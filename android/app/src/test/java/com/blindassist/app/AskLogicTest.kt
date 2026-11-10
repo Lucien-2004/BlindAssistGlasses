@@ -100,7 +100,7 @@ class AskLogicTest {
 
     @Test
     fun bareIpGetsSchemeAndDefaultPort() {
-        assertEquals("http://192.168.43.20:8765", AiServerClient.normalizeBaseUrl(" 192.168.43.20 "))
+        assertEquals("http://192.168.43.20:8787", AiServerClient.normalizeBaseUrl(" 192.168.43.20 "))
         assertEquals("http://192.168.43.20:9000", AiServerClient.normalizeBaseUrl("192.168.43.20:9000/"))
         assertEquals("http://laptop.local:8765", AiServerClient.normalizeBaseUrl("http://laptop.local:8765/"))
         assertEquals("", AiServerClient.normalizeBaseUrl("  "))

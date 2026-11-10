@@ -10,7 +10,7 @@ server's own code with fake models. Not yet tested with the real GPU server (Whi
 ## 1. Architecture
 
 ```
-Glasses (XIAO ESP32S3) ──Wi-Fi TCP 8888──▶ Android app ──HTTP──▶ AI server (laptop, port 8765)
+Glasses (XIAO ESP32S3) ──Wi-Fi TCP 8888──▶ Android app ──HTTP──▶ server (laptop, `unified_server.py`, port 8787)
                                               ▲                    Whisper → Gemma (with image) → Piper
                                               └──── answer (WAV) ──┘
 ```
@@ -31,7 +31,8 @@ When the user presses **「問問題」 (Ask)**, hears a beep, and speaks (e.g. 
 
 - Step 1 always runs right before step 2, so `/api/recognize` always has a fresh "last frame".
 - **Frames for the web frontend:** whenever an AI server is set and the app is open, it also sends the newest frame
-  to `POST /api/videoframe` every 3 s, so `GET /api/image` shows what the user is facing.
+  to `POST /api/videoframe` every 3 s, so `GET /api/image` shows what the user is facing, and the phone's GPS
+  position to `POST /api/location` every 3 s (`{"latitude", "longitude", "source": "android-app"}`); the glasses have no GPS.
   At most one upload is in flight (newer frames replace older ones instead of queueing); after a failure it waits 2 s;
   failures are only logged, never spoken. See `ask/FrameForwarder.kt`.
 - The app plays the returned WAV with Android `MediaPlayer` (Piper's 22.05 kHz mono WAV works).

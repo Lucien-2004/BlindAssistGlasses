@@ -10,10 +10,11 @@ import java.net.UnknownHostException
 import java.util.Locale
 
 /**
- * Talks to the AI server in the BlindAssistDevice repo (AiServer/test.py, port 8765), using its
- * existing API unchanged:
+ * Talks to the server in the BlindAssistDevice repo (unified_server.py, port 8787; the older
+ * AiServer/test.py on 8765 still works if the port is typed), using its existing API unchanged:
  *   POST /api/videoframe  image/jpeg → {"status": true}   (stores the "last frame")
  *   POST /api/recognize   audio/wav  → audio/wav           (Whisper → Gemma on last frame → Piper)
+ *   POST /api/location    JSON       → {"status": true}   (phone GPS for the family dashboard)
  *
  * Blocking; call from a background thread. Every failure becomes an [AiServerException] whose
  * [AiServerException.userMessage] can be spoken to the user as is.
@@ -110,7 +111,7 @@ class AiServerClient(
     }
 
     companion object {
-        const val DEFAULT_PORT = 8765
+        const val DEFAULT_PORT = 8787
 
         const val MSG_NO_URL = "還沒設定 AI 伺服器，請長按問問題設定"
         const val MSG_BAD_URL = "AI 伺服器位址格式不對"
@@ -121,7 +122,7 @@ class AiServerClient(
         const val MSG_FAILED = "AI 伺服器處理失敗，請再試一次"
 
         /**
-         * "192.168.43.20" → "http://192.168.43.20:8765"; a scheme or port typed by the user is kept.
+         * "192.168.43.20" → "http://192.168.43.20:8787"; a scheme or port typed by the user is kept.
          * Blank stays blank (= not configured).
          */
         fun normalizeBaseUrl(input: String): String {

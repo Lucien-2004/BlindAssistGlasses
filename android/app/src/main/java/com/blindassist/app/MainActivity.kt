@@ -41,6 +41,7 @@ import com.blindassist.app.guide.Obstacle
 import com.blindassist.app.guide.ObstacleMonitor
 import com.blindassist.app.nav.MapsClient
 import com.blindassist.app.nav.Navigator
+import com.blindassist.app.nav.SavedPlaceResolver
 import com.blindassist.app.speech.Command
 import com.blindassist.app.speech.CommandParser
 import com.blindassist.app.speech.Speaker
@@ -150,7 +151,8 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
             null
         }
         monitor = ObstacleMonitor(detector, speaker, this)
-        navigator = Navigator(this, MapsClient(this, BuildConfig.MAPS_API_KEY), speaker, lifecycleScope) { msg ->
+        val savedPlaces = SavedPlaceResolver({ AiServerClient.normalizeBaseUrl(aiServerUrl) })
+        navigator = Navigator(this, MapsClient(this, BuildConfig.MAPS_API_KEY), speaker, lifecycleScope, savedPlaces) { msg ->
             runOnUiThread { statusText.text = msg }
         }
         voice = VoiceCommandListener(this, this)

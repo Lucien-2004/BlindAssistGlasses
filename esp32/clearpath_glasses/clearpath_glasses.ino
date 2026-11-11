@@ -103,18 +103,29 @@ static void sonarTask(void*) {
   }
 }
 
+// write() returning 0 often only means the send buffer is momentarily full (a Wi-Fi hiccup, e.g.
+// while the wearer turns their head and frames get bigger), not that the phone is gone. Keep
+// trying until SEND_STALL_MS without progress; only then treat the link as dropped.
+static bool writeAll(const uint8_t* data, uint32_t len) {
+  uint32_t sent = 0;
+  uint32_t lastProgress = millis();
+  while (sent < len) {
+    size_t n = phone.write(data + sent, len - sent);
+    if (n > 0) {
+      sent += n;
+      lastProgress = millis();
+      continue;
+    }
+    if (!phone.connected() || millis() - lastProgress > SEND_STALL_MS) return false;
+    delay(5);
+  }
+  return true;
+}
+
 static bool sendPacket(uint8_t type, const uint8_t* data, uint32_t len) {
   uint8_t header[7] = {0xBA, 0xC1, type,
                        (uint8_t)len, (uint8_t)(len >> 8), (uint8_t)(len >> 16), (uint8_t)(len >> 24)};
-  if (phone.write(header, sizeof(header)) != sizeof(header)) return false;
-  // Large frames can take several write calls.
-  uint32_t sent = 0;
-  while (sent < len) {
-    size_t n = phone.write(data + sent, len - sent);
-    if (n == 0) return false;
-    sent += n;
-  }
-  return true;
+  return writeAll(header, sizeof(header)) && writeAll(data, len);
 }
 
 // Tells the phone where we are: "CLEARPATH <port>" to the hotspot (gateway) and to broadcast.

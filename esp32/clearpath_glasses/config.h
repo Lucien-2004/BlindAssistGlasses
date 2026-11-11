@@ -20,7 +20,7 @@
 // ---- Streaming ----------------------------------------------------------------------------
 #define TCP_PORT       8888   // must match Esp32StreamSource.DEFAULT_TCP_PORT
 #define BEACON_PORT    8889   // must match Esp32Discovery.BEACON_PORT
-#define TARGET_FPS     5
+#define TARGET_FPS     10
 #define JPEG_QUALITY   12     // 0–63, lower = better quality / bigger frames (~8–15 KB at QVGA)
 #define FRAME_SIZE     FRAMESIZE_QVGA  // 320×240, per the README spec
 // A send that makes no progress for this long means the phone is really gone. Shorter stalls

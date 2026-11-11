@@ -24,6 +24,8 @@ class ObstacleMonitor(
         /** Called on the worker thread. [frame] is the processed image. */
         fun onResult(frame: Bitmap, detections: List<Detection>, obstacles: List<Obstacle>, inferenceMs: Long)
         fun onStatus(message: String)
+        /** An urgent warning came up while [voiceMuted] was on; signal it without speaking. */
+        fun onUrgentWhileMuted() {}
     }
 
     private val fuser = ObstacleFuser()
@@ -48,6 +50,12 @@ class ObstacleMonitor(
      * spoken, so the user is not talked over but still hears 「請停下」.
      */
     @Volatile var urgentOnly = false
+
+    /**
+     * While true (the AI's spoken answer is playing) no warning is spoken at all, so the answer is
+     * never talked over; an urgent one goes to [Listener.onUrgentWhileMuted] (a vibration) instead.
+     */
+    @Volatile var voiceMuted = false
 
     override fun onFrame(frame: Bitmap) {
         pending.set(frame)
@@ -113,7 +121,9 @@ class ObstacleMonitor(
         recent.update(obstacles, now())
         if (!paused) {
             announcer.evaluate(obstacles, now())?.let {
-                if (it.urgent) speaker.speak(it.text, Speaker.Priority.URGENT)
+                if (voiceMuted) {
+                    if (it.urgent) listener.onUrgentWhileMuted()
+                } else if (it.urgent) speaker.speak(it.text, Speaker.Priority.URGENT)
                 else if (!urgentOnly) speaker.speak(it.text, Speaker.Priority.LOW)
             }
         }

@@ -11,6 +11,8 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Looper
 import android.os.SystemClock
+import android.os.VibrationEffect
+import android.os.Vibrator
 import android.text.InputType
 import android.util.Log
 import android.view.View
@@ -297,6 +299,11 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
         perfText.post { perfText.text = "YOLO $inferenceMs ms" }
     }
 
+    override fun onUrgentWhileMuted() {
+        val vibrator = getSystemService(Vibrator::class.java) ?: return
+        vibrator.vibrate(VibrationEffect.createWaveform(longArrayOf(0, 250, 120, 250), -1))
+    }
+
     override fun onStatus(message: String) {
         runOnUiThread { sourceText.text = message }
         // Connection changes matter to someone who cannot see the screen.
@@ -460,9 +467,12 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
             setStatus(getString(R.string.ask_answering))
             speaker.stop()
             speaker.suppressed = true
+            // Nothing talks over the answer, not even urgent warnings: those vibrate instead.
+            monitor.voiceMuted = true
             val started = answerPlayer.play(answer) {
                 if (generation == askGeneration) {
                     speaker.suppressed = false
+                    monitor.voiceMuted = false
                     monitor.urgentOnly = false
                     asking = false
                     setStatus(getString(R.string.ask_done))
@@ -474,6 +484,8 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
 
     private fun finishAsk(message: String) {
         asking = false
+        speaker.suppressed = false
+        monitor.voiceMuted = false
         monitor.urgentOnly = false
         setStatus(message)
         speaker.speak(message)
@@ -490,6 +502,8 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
         askClient = null
         recorder.cancel()
         answerPlayer.stop()
+        speaker.suppressed = false
+        monitor.voiceMuted = false
         monitor.urgentOnly = false
         if (asking) {
             asking = false

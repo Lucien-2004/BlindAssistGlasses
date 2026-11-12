@@ -11,8 +11,9 @@ import java.net.InetSocketAddress
 import java.net.SocketTimeoutException
 
 /**
- * Listens for fall alerts from the glasses on UDP [FallAlert.PORT] while the app is open.
- * [onFall] runs on the receiver's own thread, once per fall (copies are filtered out).
+ * Listens for fall alerts from the glasses on UDP [FallAlert.PORT] while the app is open, and
+ * answers the glasses' HELLO pings with ACK so they know the app is there (they detect falls only
+ * then). [onFall] runs on the receiver's own thread, once per fall (copies are filtered out).
  * start() and stop() are called from the main thread.
  */
 class FallAlertReceiver(context: Context, private val onFall: (sizeG: Float) -> Unit) {
@@ -62,6 +63,15 @@ class FallAlertReceiver(context: Context, private val onFall: (sizeG: Float) -> 
                                 continue
                             }
                             val text = String(packet.data, 0, packet.length, Charsets.US_ASCII)
+                            if (FallAlert.isHello(text)) {
+                                val ack = FallAlert.ACK.toByteArray(Charsets.US_ASCII)
+                                try {
+                                    s.send(DatagramPacket(ack, ack.size, packet.socketAddress))
+                                } catch (e: IOException) {
+                                    Log.d(TAG, "Could not answer the glasses' HELLO: ${e.message}")
+                                }
+                                continue
+                            }
                             if (filter.accept(text, SystemClock.elapsedRealtime())) {
                                 Log.i(TAG, "Fall alert from ${packet.address?.hostAddress}: $text")
                                 onFall(FallAlert.parse(text) ?: 0f)

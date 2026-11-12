@@ -25,6 +25,14 @@ class FallAlertTest {
         assertNull(FallAlert.parse("FALL 1 2"))
     }
 
+    @Test fun helloIsAPingNotAnAlert() {
+        assertTrue(FallAlert.isHello("HELLO"))
+        assertTrue(FallAlert.isHello("HELLO\n"))
+        assertFalse(FallAlert.isHello("FALL"))
+        assertNull(FallAlert.parse("HELLO"))
+        assertFalse(FallAlertFilter().accept("HELLO", 1_000))
+    }
+
     @Test fun copiesOfOneAlertAreAnnouncedOnce() {
         val f = FallAlertFilter(minGapMs = 1_500)
         assertTrue(f.accept("FALL 0.9", 10_000))

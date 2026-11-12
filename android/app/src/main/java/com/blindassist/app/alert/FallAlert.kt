@@ -6,10 +6,18 @@ package com.blindassist.app.alert
  * to the phone on [PORT]. They send each alert to several addresses (the phone as hotspot, the
  * subnet broadcast and 255.255.255.255) so it gets through on any network, so the same fall
  * usually arrives two or three times within a few milliseconds.
+ *
+ * The glasses only run fall detection while the app is listening: once a second they send
+ * [HELLO] to the phone on the same port and the app answers [ACK] to the sender.
  */
 object FallAlert {
     const val PORT = 8890
+    const val HELLO = "HELLO"
+    const val ACK = "ACK"
     private const val PREFIX = "FALL"
+
+    /** True for the glasses' "are you there?" ping. */
+    fun isHello(text: String): Boolean = text.trim() == HELLO
 
     /** Returns the size of the change in g (0 if not given), or null if [text] is not a fall alert. */
     fun parse(text: String): Float? {

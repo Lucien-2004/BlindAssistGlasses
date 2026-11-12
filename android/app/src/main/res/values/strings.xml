@@ -29,6 +29,8 @@
     <string name="ask_no_frame">還沒有畫面，請等影像出來再問</string>
     <string name="ask_cancelled">已取消這個問題</string>
     <string name="ask_play_failed">回答的聲音無法播放</string>
+    <string name="fall_warning">小心</string>
+    <string name="fall_status">眼鏡偵測到可能跌倒！</string>
     <string name="ai_server_title">AI 伺服器位址</string>
     <string name="ai_server_hint">筆電的 IP，例如 192.168.43.20（預設連接埠 8787）</string>
     <string name="ai_server_set">AI 伺服器：%1$s</string>

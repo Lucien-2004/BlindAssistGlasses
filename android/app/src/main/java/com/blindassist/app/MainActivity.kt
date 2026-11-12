@@ -46,6 +46,7 @@ import com.blindassist.app.nav.Navigator
 import com.blindassist.app.nav.SavedPlaceResolver
 import com.blindassist.app.speech.Command
 import com.blindassist.app.speech.CommandParser
+import com.blindassist.app.speech.SourceChoice
 import com.blindassist.app.speech.Speaker
 import com.blindassist.app.speech.VoiceCommandListener
 import com.blindassist.app.ui.DetectionOverlayView
@@ -95,6 +96,12 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
     private var askClient: AiServerClient? = null
     /** Bumped for every new question and on cancel, so late results of an abandoned question are ignored. */
     private var askGeneration = 0
+    /** Bumped whenever a spoken question (「你想去哪裡？」…) is started or abandoned; stale callbacks check it. */
+    private var promptToken = 0
+    private var talkPrompting = false
+    /** The next recognized speech answers 「要用眼鏡還是手機鏡頭？」 instead of being a command. */
+    private var awaitingSource = false
+    private var sourceDialog: AlertDialog? = null
     private var pendingRecordingStart: Runnable? = null
 
     // Keeps the AI server's last frame fresh so the team's web frontend shows a live view.
@@ -165,12 +172,9 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
         askButton.setOnClickListener { onAskPressed() }
         askButton.setOnLongClickListener { askServerUrl(); true }
 
-        talkButton.setOnClickListener {
-            if (voice.listening) voice.cancel() else startListening()
-        }
-        findViewById<Button>(R.id.describeButton).setOnClickListener { describeScene() }
-        findViewById<Button>(R.id.stopNavButton).setOnClickListener { navigator.stop() }
-        findViewById<Button>(R.id.sourceButton).setOnClickListener { chooseSource() }
+        // 「前面有什麼」 and 「停止導航」 have no buttons any more; both are voice commands on the talk button.
+        talkButton.setOnClickListener { onTalkPressed() }
+        findViewById<Button>(R.id.sourceButton).setOnClickListener { onSourcePressed() }
 
         speaker.speak(getString(R.string.welcome))
     }
@@ -191,6 +195,9 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
     override fun onStop() {
         super.onStop()
         // Also drops a pending automatic retry, so recognition never restarts in the background.
+        promptToken++
+        talkPrompting = false
+        awaitingSource = false
         voice.cancel()
         source?.stop()
         source = null
@@ -248,18 +255,56 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
         override fun onStatus(message: String) = monitor.onStatus(message)
     }
 
-    private fun chooseSource() {
+    /**
+     * 影像來源: asks 「要用眼鏡還是手機鏡頭？」 aloud and listens for the answer, and shows the same
+     * choice on screen for anyone who can see it. Whichever answers first wins.
+     */
+    private fun onSourcePressed() {
+        if (voice.listening) voice.cancel()
+        sourceDialog?.dismiss()
         val labels = arrayOf(
             getString(R.string.source_phone), getString(R.string.source_wifi),
         )
-        AlertDialog.Builder(this)
+        sourceDialog = AlertDialog.Builder(this)
             .setTitle(R.string.choose_source)
             .setSingleChoiceItems(labels, sourceType.ordinal) { dialog, which ->
                 dialog.dismiss()
+                cancelSourceQuestion()
                 val type = SourceType.entries[which]
                 if (type == SourceType.WIFI) askWifiHost() else applySource(type)
             }
+            .setOnDismissListener { sourceDialog = null }
             .show()
+        val token = ++promptToken
+        setStatus(getString(R.string.source_question))
+        speaker.prompt(getString(R.string.source_question)) {
+            if (token != promptToken || sourceDialog == null) return@prompt
+            awaitingSource = true
+            startListening(keepPrompt = true)
+        }
+    }
+
+    private fun cancelSourceQuestion() {
+        promptToken++
+        if (awaitingSource) {
+            awaitingSource = false
+            if (voice.listening) voice.cancel()
+        }
+    }
+
+    /** The spoken answer to 「要用眼鏡還是手機鏡頭？」. */
+    private fun onSourceAnswer(text: String) {
+        awaitingSource = false
+        val glasses = SourceChoice.parse(text)
+        if (glasses == null) {
+            speaker.speak(getString(R.string.source_not_understood))
+            return
+        }
+        val type = if (glasses) SourceType.WIFI else SourceType.PHONE
+        sourceDialog?.dismiss()
+        // By voice there is no address to type: the glasses are found automatically (or the saved address is used).
+        applySource(type)
+        speaker.speak(getString(if (type == SourceType.WIFI) R.string.source_set_wifi else R.string.source_set_phone))
     }
 
     private fun askWifiHost() {
@@ -312,7 +357,31 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
 
     // --- Voice commands ---------------------------------------------------------------------------
 
-    private fun startListening() {
+    /** 說話: asks 「你想去哪裡？」 first, then listens. Pressing again while it asks or listens stops it. */
+    private fun onTalkPressed() {
+        if (voice.listening || talkPrompting) {
+            promptToken++
+            talkPrompting = false
+            speaker.stop()
+            voice.cancel()
+            talkButton.setText(R.string.talk)
+            return
+        }
+        cancelSourceQuestion()
+        if (asking) cancelQuestion()
+        answerPlayer.stop()
+        val token = ++promptToken
+        talkPrompting = true
+        setStatus(getString(R.string.talk_question))
+        speaker.prompt(getString(R.string.talk_question)) {
+            if (token != promptToken) return@prompt
+            talkPrompting = false
+            startListening()
+        }
+    }
+
+    private fun startListening(keepPrompt: Boolean = false) {
+        if (!keepPrompt) awaitingSource = false
         // The big button always wins: drop any question in progress (including its beep delay and a
         // pending answer) so a question and a voice command never share the microphone.
         if (asking) cancelQuestion()
@@ -333,6 +402,7 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
 
     override fun onText(text: String) {
         setStatus("你說：$text")
+        if (awaitingSource) return onSourceAnswer(text)
         when (val cmd = CommandParser.parse(text)) {
             is Command.Navigate -> navigator.navigateTo(cmd.destination, cmd.nearest)
             Command.StopNavigation -> navigator.stop()
@@ -344,6 +414,7 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
     }
 
     override fun onFailure(message: String) {
+        awaitingSource = false
         setStatus(message)
         speaker.speak(message)
     }
@@ -394,22 +465,29 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
             return
         }
         if (voice.listening) voice.cancel()
+        cancelSourceQuestion()
+        talkPrompting = false
         answerPlayer.stop()
         val generation = ++askGeneration
         asking = true
-        setQuietForMicrophone(true)
         askButton.setText(R.string.ask_recording)
-        setStatus(getString(R.string.ask_recording_status))
-        // The beep tells someone who cannot see the screen when to start talking.
-        beeper?.startTone(ToneGenerator.TONE_PROP_BEEP, 150)
-        val start = Runnable {
-            pendingRecordingStart = null
-            if (generation == askGeneration && asking && !recorder.isRecording) {
-                recorder.start { result -> runOnUiThread { onQuestionRecorded(generation, result) } }
+        setStatus(getString(R.string.ask_question))
+        // Ask first, then go quiet and beep: the microphone must not record the question being asked.
+        speaker.prompt(getString(R.string.ask_question)) {
+            if (generation != askGeneration || !asking) return@prompt
+            setQuietForMicrophone(true)
+            setStatus(getString(R.string.ask_recording_status))
+            // The beep tells someone who cannot see the screen when to start talking.
+            beeper?.startTone(ToneGenerator.TONE_PROP_BEEP, 150)
+            val start = Runnable {
+                pendingRecordingStart = null
+                if (generation == askGeneration && asking && !recorder.isRecording) {
+                    recorder.start { result -> runOnUiThread { onQuestionRecorded(generation, result) } }
+                }
             }
+            pendingRecordingStart = start
+            askButton.postDelayed(start, BEEP_LEAD_MS)
         }
-        pendingRecordingStart = start
-        askButton.postDelayed(start, BEEP_LEAD_MS)
     }
 
     private fun onQuestionRecorded(generation: Int, result: QuestionRecorder.Result) {

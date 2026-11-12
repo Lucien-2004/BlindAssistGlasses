@@ -1,12 +1,15 @@
 <resources>
     <string name="app_name">ClearPath AI</string>
-    <string name="talk">按一下說話</string>
+    <string name="talk">說話</string>
+    <string name="talk_question">你想去哪裡？</string>
     <string name="listening">聆聽中…</string>
-    <string name="describe">前面有什麼</string>
-    <string name="stop_nav">停止導航</string>
     <string name="choose_source">影像來源</string>
+    <string name="source_question">要用眼鏡還是手機鏡頭？</string>
+    <string name="source_not_understood">沒聽懂，請再按影像來源，說眼鏡或手機</string>
+    <string name="source_set_wifi">已切換到眼鏡</string>
+    <string name="source_set_phone">已切換到手機鏡頭</string>
     <string name="status_idle">說出「帶我去全家便利商店」開始導航</string>
-    <string name="welcome">ClearPath 已啟動。按下畫面下方的大按鈕，說出想去的地方。</string>
+    <string name="welcome">ClearPath 已啟動。下方三個按鈕由左到右是：說話、問問題、影像來源。</string>
     <string name="help">你可以說：帶我去某個地方、附近的便利商店、前面有什麼、再說一次、停止導航。想問眼前的東西，按「問問題」，聽到嗶聲後發問。</string>
     <string name="source_phone">手機鏡頭（測試用）</string>
     <string name="source_wifi">眼鏡（Wi-Fi）</string>
@@ -14,6 +17,7 @@
     <string name="wifi_host_hint">留空＝自動尋找（建議）</string>
     <string name="model_missing">找不到 YOLO 模型，只使用超聲波偵測</string>
     <string name="ask">問問題</string>
+    <string name="ask_question">你想問什麼？</string>
     <string name="ask_recording">錄音中…</string>
     <string name="ask_recording_status">嗶聲後請發問，例如「這是什麼」，說完會自動送出</string>
     <string name="ask_thinking">收到，正在分析畫面</string>

@@ -38,6 +38,23 @@ XIAO ESP32S3 連上熱點 ──每秒廣播 UDP "CLEARPATH 8888" 到 port 8889�
 | `0x01` | 鏡頭 JPEG | 一張完整 JPEG（320×240，品質 12） |
 | `0x02` | 第二顆鏡頭 JPEG | 保留給雙目測距（需要第二片 XIAO），App 目前尚未使用 |
 | `0x10` | 超聲波距離 | N 個 uint16 LE，單位公分，順序 **左 → 中 → 右**；沒有回波填 `0xFFFF` |
+| `0x20` | 跌倒 | float32 LE：0.2 秒內 y 軸變化（g）。App 說「小心」並 POST `/api/caution` 給伺服器 |
+| `0x21` | IMU | 2 × float32 LE（x, y，單位 g），每 0.1 秒一次，順便保持連線 |
+| `0x22` | 前方障礙物 | uint16 LE 公分。中間超聲波 < 100 cm 時送（仍很近則每 3 秒再送），App 說「前方有障礙物，請小心」 |
+| `0x23` | 方向（眼鏡羅盤） | float32 LE 角度（0 = 北、90 = 東、180 = 南、270 = 西）+ uint8（0 北 1 東 2 南 3 西），每 0.5 秒 |
+
+整合韌體（相機 + 超聲波 + 跌倒 + 羅盤）：`StudioProjects/esp32-cam/esp32-cam.ino`。
+`0x20`/`0x21` 已用於跌倒 / IMU，下面「規劃中」的麥克風若要做，請改用其他 type。
+
+### App 送給伺服器
+
+- `POST /api/location`：多了 `heading`、`direction`、`headingSource:"esp32"`（方向來自眼鏡羅盤，不用手機的；
+  3 秒內沒收到眼鏡方向就不帶這三個欄位）：
+  `{"latitude":24.9907820,"longitude":121.3465250,"heading":92.0,"direction":"東","headingSource":"esp32","source":"android-app"}`
+- `POST /api/caution`（跌倒時送一次）：
+  `{"event":"fall","message":"使用者可能跌倒","sizeG":0.85,"time":1763000000000,"latitude":24.9907820,"longitude":121.3465250,"heading":92.0,"direction":"東","source":"android-app","sensor":"esp32"}`
+  - `time`：手機的 Unix 時間（毫秒）；`latitude`/`longitude`/`heading`/`direction` 不知道時為 `null`。
+  - 伺服器回任何 2xx 即可。
 
 - payload 上限 512 KB，超過會被視為壞封包並重新同步。
 - 超聲波每 120 ms 送一次；App 只採用 1.5 秒內的讀數。

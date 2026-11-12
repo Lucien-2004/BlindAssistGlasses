@@ -60,6 +60,9 @@ class Esp32StreamSource(
                                     ?.let(sink::onFrame)
                             Esp32Protocol.TYPE_ULTRASONIC ->
                                 sink.onUltrasonic(Esp32Protocol.decodeUltrasonic(packet.payload))
+                            Esp32Protocol.TYPE_FALL ->
+                                sink.onFall(Esp32Protocol.decodeFall(packet.payload))
+                            // TYPE_IMU and unknown types: nothing to do (they keep the link alive).
                         }
                     }
                 }

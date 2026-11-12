@@ -44,7 +44,6 @@ import com.blindassist.app.guide.ObstacleMonitor
 import com.blindassist.app.nav.MapsClient
 import com.blindassist.app.nav.Navigator
 import com.blindassist.app.nav.SavedPlaceResolver
-import com.blindassist.app.alert.FallAlertReceiver
 import com.blindassist.app.speech.Command
 import com.blindassist.app.speech.CommandParser
 import com.blindassist.app.speech.SourceChoice
@@ -103,7 +102,6 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
     /** The next recognized speech answers 「要用眼鏡還是手機鏡頭？」 instead of being a command. */
     private var awaitingSource = false
     private var sourceDialog: AlertDialog? = null
-    private lateinit var fallReceiver: FallAlertReceiver
     private var pendingRecordingStart: Runnable? = null
 
     // Keeps the AI server's last frame fresh so the team's web frontend shows a live view.
@@ -178,14 +176,11 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
         talkButton.setOnClickListener { onTalkPressed() }
         findViewById<Button>(R.id.sourceButton).setOnClickListener { onSourcePressed() }
 
-        fallReceiver = FallAlertReceiver(this) { sizeG -> runOnUiThread { onFallAlert(sizeG) } }
-
         speaker.speak(getString(R.string.welcome))
     }
 
     override fun onStart() {
         super.onStart()
-        fallReceiver.start()
         ensurePermissionsAndStart()
         startFrameForwarding()
     }
@@ -199,7 +194,6 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
 
     override fun onStop() {
         super.onStop()
-        fallReceiver.stop()
         // Also drops a pending automatic retry, so recognition never restarts in the background.
         promptToken++
         talkPrompting = false
@@ -259,6 +253,7 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
         }
         override fun onUltrasonic(distancesCm: IntArray) = monitor.onUltrasonic(distancesCm)
         override fun onStatus(message: String) = monitor.onStatus(message)
+        override fun onFall(sizeG: Float) = runOnUiThread { onFallAlert(sizeG) }
     }
 
     /**

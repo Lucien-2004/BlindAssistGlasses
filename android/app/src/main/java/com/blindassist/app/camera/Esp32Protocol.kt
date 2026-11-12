@@ -17,11 +17,23 @@ object Esp32Protocol {
     /** Reserved for the second stereo camera; not consumed yet. */
     const val TYPE_JPEG_RIGHT = 0x02
     const val TYPE_ULTRASONIC = 0x10
+    /** Possible fall seen by the glasses' MPU6050. Payload: float32 LE change in g (may be empty). */
+    const val TYPE_FALL = 0x20
+    /** MPU6050 x, y in g (2 × float32 LE), sent about 10 times a second; also keeps the link alive. */
+    const val TYPE_IMU = 0x21
 
     const val MAX_PAYLOAD = 512 * 1024
     const val NO_ECHO = 0xFFFF
 
     class Packet(val type: Int, val payload: ByteArray)
+
+    /** Size of the change in a [TYPE_FALL] payload; 0 when the payload carries none. */
+    fun decodeFall(payload: ByteArray): Float {
+        if (payload.size < 4) return 0f
+        val bits = (payload[0].toInt() and 0xFF) or ((payload[1].toInt() and 0xFF) shl 8) or
+            ((payload[2].toInt() and 0xFF) shl 16) or ((payload[3].toInt() and 0xFF) shl 24)
+        return Float.fromBits(bits).takeIf { it.isFinite() && it >= 0f } ?: 0f
+    }
 
     /** Decodes uint16 little-endian centimetre readings; NO_ECHO becomes -1. */
     fun decodeUltrasonic(payload: ByteArray): IntArray {

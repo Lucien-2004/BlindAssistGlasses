@@ -11,6 +11,9 @@ interface FrameSink {
     fun onUltrasonic(distancesCm: IntArray)
 
     fun onStatus(message: String)
+
+    /** The glasses' MPU6050 saw a sudden change (possible fall); [sizeG] is how big it was. */
+    fun onFall(sizeG: Float) {}
 }
 
 interface FrameSource {

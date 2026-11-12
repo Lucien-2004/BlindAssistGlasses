@@ -1,6 +1,8 @@
 package com.blindassist.app.ask
 
+import java.io.BufferedReader
 import java.io.IOException
+import java.io.InputStreamReader
 import java.net.ConnectException
 import java.net.HttpURLConnection
 import java.net.InetSocketAddress
@@ -16,6 +18,7 @@ import java.util.Locale
  * AiServer/test.py on 8765 still works if the port is typed), using its existing API unchanged:
  *   POST /api/videoframe  image/jpeg → {"status": true}   (stores the "last frame")
  *   POST /api/recognize   audio/wav  → audio/wav           (Whisper → Gemma on last frame → Piper)
+ *     with Accept: application/x-ndjson the server streams one WAV per sentence instead (see [askStreaming])
  *   POST /api/location    JSON       → {"status": true}   (phone GPS for the family dashboard)
  *
  * Blocking; call from a background thread. Every failure becomes an [AiServerException] whose
@@ -107,7 +110,68 @@ class AiServerClient(
         return answer
     }
 
+    /**
+     * Sends the recorded question and hands back the spoken answer one sentence at a time, as soon
+     * as the server has each one, so the user hears the start of the answer while Gemma is still
+     * writing the rest (SharedProtocol/API.md, `Accept: application/x-ndjson`).
+     *
+     * [onSentence] runs on the calling (background) thread, once per sentence, in order. A server
+     * without streaming answers with one plain WAV, which arrives as a single sentence.
+     * Returns how many sentences arrived. Throws [AiServerException] if none did.
+     */
+    fun askStreaming(wav: ByteArray, onSentence: (Sentence) -> Unit): Int {
+        var count = 0
+        post("/api/recognize", "audio/wav", wav, accept = STREAM_ACCEPT) { contentType, input ->
+            if (!contentType.startsWith(STREAM_CONTENT_TYPE)) {
+                val whole = input.readBytes()
+                if (whole.isEmpty()) throw AiServerException(MSG_FAILED, "empty answer")
+                count = 1
+                onSentence(Sentence(1, "", whole))
+                return@post
+            }
+            val reader = BufferedReader(InputStreamReader(input, Charsets.UTF_8))
+            while (true) {
+                val line = reader.readLine() ?: break
+                when (val event = parseStreamEvent(line)) {
+                    null -> continue
+                    is StreamEvent.Audio -> {
+                        count++
+                        onSentence(event.sentence)
+                    }
+                    is StreamEvent.Done -> break
+                    is StreamEvent.Error -> {
+                        // Sentences already played stay played; with none, it is a plain failure.
+                        if (count == 0) throw AiServerException(MSG_FAILED, "stream error: ${event.message}")
+                        break
+                    }
+                }
+            }
+        }
+        if (count == 0) throw AiServerException(MSG_FAILED, "stream ended without audio")
+        return count
+    }
+
+    class Sentence(val index: Int, val text: String, val wav: ByteArray)
+
+    sealed class StreamEvent {
+        class Audio(val sentence: Sentence) : StreamEvent()
+        object Done : StreamEvent()
+        class Error(val message: String) : StreamEvent()
+    }
+
     private fun post(path: String, contentType: String, body: ByteArray): ByteArray {
+        var result = ByteArray(0)
+        post(path, contentType, body, accept = null) { _, input -> result = input.readBytes() }
+        return result
+    }
+
+    private fun post(
+        path: String,
+        contentType: String,
+        body: ByteArray,
+        accept: String?,
+        readBody: (contentType: String, input: java.io.InputStream) -> Unit,
+    ) {
         if (baseUrl.isEmpty()) throw AiServerException(MSG_NO_URL, "no server url")
         if (cancelled) throw AiServerException(MSG_FAILED, "cancelled")
         var connected = false
@@ -124,6 +188,7 @@ class AiServerClient(
             conn.connectTimeout = connectTimeoutMs
             conn.readTimeout = readTimeoutMs
             conn.setRequestProperty("Content-Type", contentType)
+            if (accept != null) conn.setRequestProperty("Accept", accept)
             conn.setFixedLengthStreamingMode(body.size)
             conn.connect()
             connected = true
@@ -135,7 +200,8 @@ class AiServerClient(
                 val error = conn.errorStream?.use { it.readBytes() }?.toString(Charsets.UTF_8).orEmpty()
                 throw AiServerException(messageForStatus(code, error), "HTTP $code $path: $error")
             }
-            return conn.inputStream.use { it.readBytes() }
+            val responseType = conn.contentType.orEmpty().lowercase(Locale.ROOT)
+            conn.inputStream.use { readBody(responseType, it) }
         } catch (e: AiServerException) {
             throw e
         } catch (e: SocketTimeoutException) {
@@ -156,6 +222,8 @@ class AiServerClient(
 
     companion object {
         const val DEFAULT_PORT = 8787
+        const val STREAM_CONTENT_TYPE = "application/x-ndjson"
+        const val STREAM_ACCEPT = "application/x-ndjson, audio/wav"
 
         const val MSG_NO_URL = "還沒設定 AI 伺服器，請長按問問題設定"
         const val MSG_BAD_URL = "AI 伺服器位址格式不對"
@@ -189,6 +257,67 @@ class AiServerClient(
                 latitude,
                 longitude,
             )
+
+        /**
+         * One line of the streamed answer, e.g.
+         * `{"type":"audio","index":1,"text":"前方有椅子。","contentType":"audio/wav","audio":"UklGR..."}`,
+         * `{"type":"done","sentenceCount":3}` or `{"type":"error","error":"..."}`.
+         * Returns null for blank or unknown lines, which are skipped.
+         */
+        fun parseStreamEvent(line: String): StreamEvent? {
+            if (line.isBlank()) return null
+            return when (jsonString(line, "type")) {
+                "audio" -> {
+                    val audio = jsonString(line, "audio") ?: return null
+                    val wav = try { java.util.Base64.getDecoder().decode(audio) } catch (e: IllegalArgumentException) {
+                        return null
+                    }
+                    if (wav.isEmpty()) return null
+                    val index = Regex("\"index\"\\s*:\\s*(\\d+)").find(line)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+                    StreamEvent.Audio(Sentence(index, jsonString(line, "text").orEmpty(), wav))
+                }
+                "done" -> StreamEvent.Done
+                "error" -> StreamEvent.Error(jsonString(line, "error").orEmpty())
+                else -> null
+            }
+        }
+
+        /**
+         * The string value of a top-level key in a flat JSON object, with escapes undone. Small on
+         * purpose: org.json is not available in plain unit tests, and the events are one level deep.
+         */
+        internal fun jsonString(json: String, key: String): String? {
+            val start = Regex("\"" + Regex.escape(key) + "\"\\s*:\\s*\"").find(json) ?: return null
+            val out = StringBuilder()
+            var i = start.range.last + 1
+            while (i < json.length) {
+                val c = json[i]
+                when {
+                    c == '"' -> return out.toString()
+                    c == '\\' && i + 1 < json.length -> {
+                        val n = json[i + 1]
+                        when (n) {
+                            'n' -> out.append('\n')
+                            't' -> out.append('\t')
+                            'r' -> out.append('\r')
+                            'b' -> out.append('\b')
+                            'f' -> out.append('\u000C')
+                            'u' -> {
+                                if (i + 5 >= json.length) return null
+                                out.append(json.substring(i + 2, i + 6).toInt(16).toChar())
+                                i += 4
+                            }
+                            else -> out.append(n)
+                        }
+                        i += 2
+                        continue
+                    }
+                    else -> out.append(c)
+                }
+                i++
+            }
+            return null
+        }
 
         /** Maps the server's error responses (see AiServer/test.py) to something worth saying aloud. */
         fun messageForStatus(code: Int, body: String): String = when {

@@ -440,45 +440,66 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
                     speaker.speak(getString(R.string.ask_still_thinking))
                 }
             }
-            val answer = try {
+            // The server sends the answer one sentence at a time (SharedProtocol/API.md); the first
+            // sentence plays while Gemma is still writing the rest, instead of after all of it.
+            var answerStarted = false
+            fun onSentence(sentence: AiServerClient.Sentence) {
+                if (generation != askGeneration || !asking) return
+                if (!lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return
+                if (!answerStarted) {
+                    answerStarted = true
+                    reminder.cancel()
+                    setStatus(getString(R.string.ask_answering))
+                    speaker.stop()
+                    speaker.suppressed = true
+                    // Nothing talks over the answer, not even urgent warnings: those vibrate instead.
+                    monitor.voiceMuted = true
+                    answerPlayer.start {
+                        if (generation == askGeneration) {
+                            speaker.suppressed = false
+                            monitor.voiceMuted = false
+                            monitor.urgentOnly = false
+                            asking = false
+                            setStatus(getString(R.string.ask_done))
+                        }
+                    }
+                }
+                answerPlayer.add(sentence.wav)
+            }
+            try {
                 withContext(Dispatchers.IO) {
                     client.sendFrame(frame.toJpeg())
-                    client.ask(wav)
+                    client.askStreaming(wav) { sentence -> askButton.post { onSentence(sentence) } }
                 }
             } catch (e: CancellationException) {
                 throw e
-            } catch (e: AiServerClient.AiServerException) {
-                if (generation != askGeneration) return@launch
-                Log.w(TAG, "AI server: ${e.detail}", e)
-                return@launch finishAsk(e.userMessage)
             } catch (e: Exception) {
+                val detail = (e as? AiServerClient.AiServerException)?.detail ?: e.toString()
+                Log.w(TAG, "AI server: $detail", e)
                 if (generation != askGeneration) return@launch
-                Log.w(TAG, "AI server request failed", e)
-                return@launch finishAsk(AiServerClient.MSG_FAILED)
+                // Sentences that already arrived keep playing; the answer just ends there.
+                if (!answerStarted) {
+                    return@launch finishAsk(
+                        (e as? AiServerClient.AiServerException)?.userMessage ?: AiServerClient.MSG_FAILED
+                    )
+                }
             } finally {
                 reminder.cancel()
             }
-            if (generation != askGeneration || !asking) return@launch
-            if (!lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
-                asking = false
-                monitor.urgentOnly = false
-                return@launch
-            }
-            setStatus(getString(R.string.ask_answering))
-            speaker.stop()
-            speaker.suppressed = true
-            // Nothing talks over the answer, not even urgent warnings: those vibrate instead.
-            monitor.voiceMuted = true
-            val started = answerPlayer.play(answer) {
-                if (generation == askGeneration) {
-                    speaker.suppressed = false
-                    monitor.voiceMuted = false
-                    monitor.urgentOnly = false
+            // Sentences posted above may still be queued; end the answer after them, in the same queue.
+            askButton.post {
+                if (generation != askGeneration) return@post
+                if (answerStarted) {
+                    answerPlayer.endOfAnswer()
+                } else if (asking) {
+                    // Background, or every sentence failed to arrive in time.
                     asking = false
-                    setStatus(getString(R.string.ask_done))
+                    monitor.urgentOnly = false
+                    if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+                        finishAsk(getString(R.string.ask_play_failed))
+                    }
                 }
             }
-            if (!started && generation == askGeneration) finishAsk(getString(R.string.ask_play_failed))
         }
     }
 

@@ -8,31 +8,83 @@ import android.os.Looper
 import android.util.Log
 import java.io.File
 
-/** Plays the AI server's spoken answer (WAV from Piper). Call from the main thread. */
+/**
+ * Plays the AI server's spoken answer (WAV from Piper). Call from the main thread.
+ *
+ * The answer can arrive whole ([play]) or one sentence at a time while the server is still
+ * writing the rest ([start], then [add] per sentence, then [endOfAnswer]). Sentences play back to
+ * back in the order they were added; [done] runs once, after the last one or when stopped.
+ */
 class AnswerPlayer(context: Context) {
     private val file = File(context.cacheDir, "ai_answer.wav")
     private val handler = Handler(Looper.getMainLooper())
+    private val queue = SentenceQueue()
     private var player: MediaPlayer? = null
     private var onDone: (() -> Unit)? = null
 
     /**
      * Safety net: some devices (seen on the Android 17 emulator) never report that playback
-     * finished, which left the app stuck in 「AI 回答中…」. Give up a little after the answer's length.
+     * finished, which left the app stuck in 「AI 回答中…」. Give up on a sentence a little after its length.
      */
     private val watchdog = Runnable {
-        Log.w(TAG, "No completion callback from MediaPlayer; ending playback")
-        stop()
+        Log.w(TAG, "No completion callback from MediaPlayer; moving on")
+        releasePlayer()
+        playNext()
     }
 
-    val isPlaying: Boolean get() = player != null
+    /** True from [start] (or [play]) until the whole answer has played or [stop] ran. */
+    val isPlaying: Boolean get() = onDone != null
 
     /**
-     * [done] runs once, when playback ends, fails or is stopped.
+     * Plays a complete answer. [done] runs once, when playback ends, fails or is stopped.
      * Returns false if the audio could not be played at all ([done] has then already run).
      */
     fun play(wav: ByteArray, done: () -> Unit): Boolean {
+        start(done)
+        add(wav)
+        endOfAnswer()
+        return isPlaying || playedAny
+    }
+
+    private var playedAny = false
+
+    /** Begins an answer that will arrive in pieces; nothing plays until [add]. */
+    fun start(done: () -> Unit) {
         stop()
+        queue.reset()
+        playedAny = false
         onDone = done
+    }
+
+    /** Queues the next sentence; plays right away if nothing is playing. */
+    fun add(wav: ByteArray) {
+        if (onDone == null) return   // stopped meanwhile
+        queue.add(wav)
+        if (player == null) playNext()
+    }
+
+    /** No more sentences are coming; [done] runs once the queued ones have played. */
+    fun endOfAnswer() {
+        if (onDone == null) return
+        queue.end()
+        if (player == null) playNext()
+    }
+
+    fun stop() {
+        queue.reset()
+        releasePlayer()
+        finish()
+    }
+
+    private fun playNext() {
+        when (val next = queue.next()) {
+            is SentenceQueue.Next.Play -> if (!playNow(next.wav)) playNext()
+            SentenceQueue.Next.Finished -> finish()
+            SentenceQueue.Next.Wait -> Unit   // the next sentence is still on its way
+        }
+    }
+
+    private fun playNow(wav: ByteArray): Boolean {
         try {
             file.writeBytes(wav)
             val p = MediaPlayer()
@@ -45,31 +97,39 @@ class AnswerPlayer(context: Context) {
                     .build()
             )
             p.setDataSource(file.absolutePath)
-            p.setOnCompletionListener { stop() }
+            p.setOnCompletionListener {
+                releasePlayer()
+                playNext()
+            }
             p.setOnErrorListener { _, what, extra ->
                 Log.w(TAG, "MediaPlayer error what=$what extra=$extra")
-                stop()
+                releasePlayer()
+                playNext()
                 true
             }
             p.prepare()
             p.start()
+            playedAny = true
             val lengthMs = p.duration.takeIf { it > 0 } ?: UNKNOWN_LENGTH_MS
             handler.postDelayed(watchdog, lengthMs.toLong() + WATCHDOG_MARGIN_MS)
+            return true
         } catch (e: Exception) {
-            Log.w(TAG, "Could not play the answer", e)
-            stop()
+            Log.w(TAG, "Could not play a sentence of the answer", e)
+            releasePlayer()
             return false
         }
-        return true
     }
 
-    fun stop() {
+    private fun releasePlayer() {
         handler.removeCallbacks(watchdog)
         player?.let {
             try { it.stop() } catch (_: Exception) {}
             it.release()
         }
         player = null
+    }
+
+    private fun finish() {
         onDone?.let { onDone = null; it() }
     }
 

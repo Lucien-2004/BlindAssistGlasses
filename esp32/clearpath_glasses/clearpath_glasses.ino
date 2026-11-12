@@ -97,9 +97,12 @@ static uint16_t measureCm(int trig, int echo) {
 static void sonarTask(void*) {
   for (;;) {
     for (int i = 0; i < SONAR_COUNT; i++) {
-      sonarCm[i] = measureCm(SONAR_TRIG[i], SONAR_ECHO[i]);
+      sonarCm[i] = SONAR_TRIG[i] < 0 ? NO_ECHO : measureCm(SONAR_TRIG[i], SONAR_ECHO[i]);
       vTaskDelay(pdMS_TO_TICKS(10));  // let echoes die down before the next sensor
     }
+    // With only one sensor fitted the loop is short; keep >= 60 ms between pings of the same
+    // sensor so it does not hear the previous ping's late echo.
+    vTaskDelay(pdMS_TO_TICKS(30));
   }
 }
 
@@ -187,6 +190,8 @@ void setup() {
   Serial.println("ClearPath glasses starting");
 
   for (int i = 0; i < SONAR_COUNT; i++) {
+    sonarCm[i] = NO_ECHO;
+    if (SONAR_TRIG[i] < 0) continue;  // sensor not fitted
     pinMode(SONAR_TRIG[i], OUTPUT);
     digitalWrite(SONAR_TRIG[i], LOW);
     pinMode(SONAR_ECHO[i], INPUT);

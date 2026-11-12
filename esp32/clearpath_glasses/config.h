@@ -30,9 +30,13 @@
 // ---- Ultrasonic sensors (left → centre → right) --------------------------------------------
 // Use 3.3 V-compatible modules (HC-SR04P, RCWL-1601, US-100 in pulse mode). A classic 5 V
 // HC-SR04 drives ECHO at 5 V and needs a voltage divider before it reaches the XIAO.
-// D0–D5 are free on the Sense board (camera, mic and SD card use other pins).
+// Wiring of 2026-11-12: only the CENTRE sensor is used (TRIG D6, ECHO D7 through a divider).
+// D0–D2 now drive the MAX98357A amp and D4/D5 are the I2C bus (MPU6050 + compass).
+// D6/D7 are UART0, so set Tools > USB CDC On Boot: Enabled (Serial over USB), or the sensor fails.
+// The phone still gets three readings (left, centre, right); a disabled sensor (-1 pin) always
+// reports "no echo", so the app needs no change.
 #define SONAR_COUNT 3
-static const int SONAR_TRIG[SONAR_COUNT] = {D0, D2, D4};
-static const int SONAR_ECHO[SONAR_COUNT] = {D1, D3, D5};
+static const int SONAR_TRIG[SONAR_COUNT] = {-1, D6, -1};
+static const int SONAR_ECHO[SONAR_COUNT] = {-1, D7, -1};
 #define SONAR_MAX_CM       400  // further than this is reported as "no echo"
 #define SONAR_INTERVAL_MS  120  // how often the reading set is sent to the phone

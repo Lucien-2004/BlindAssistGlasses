@@ -62,6 +62,12 @@ class Esp32StreamSource(
                                 sink.onUltrasonic(Esp32Protocol.decodeUltrasonic(packet.payload))
                             Esp32Protocol.TYPE_FALL ->
                                 sink.onFall(Esp32Protocol.decodeFall(packet.payload))
+                            Esp32Protocol.TYPE_OBSTACLE ->
+                                sink.onObstacleAlert(Esp32Protocol.decodeObstacle(packet.payload))
+                            Esp32Protocol.TYPE_HEADING ->
+                                Esp32Protocol.decodeHeading(packet.payload)?.let {
+                                    sink.onHeading(it, Esp32Protocol.directionName(it))
+                                }
                             // TYPE_IMU and unknown types: nothing to do (they keep the link alive).
                         }
                     }

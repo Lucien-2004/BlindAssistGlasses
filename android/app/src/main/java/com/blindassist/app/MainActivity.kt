@@ -4,9 +4,11 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.location.Geocoder
 import android.location.Location
 import android.media.AudioManager
 import android.media.ToneGenerator
+import android.os.BatteryManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Looper
@@ -111,10 +113,18 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
     @Volatile private var liveObstaclesAt = 0L
     // Same idea for the phone's GPS position (the glasses have no GPS).
     @Volatile private var locationForwarder: FrameForwarder<Location>? = null
+    /** Last GPS fix, for the /api/caution report when the glasses see a fall. */
+    @Volatile private var lastLocation: Location? = null
+    /** Facing direction from the glasses' compass (the phone's own compass is not used). */
+    @Volatile private var espHeading: Float? = null
+    @Volatile private var espHeadingAt = 0L
     private val fusedLocation by lazy { LocationServices.getFusedLocationProviderClient(this) }
     private val locationCallback = object : LocationCallback() {
         override fun onLocationResult(result: LocationResult) {
-            result.lastLocation?.let { locationForwarder?.offer(it) }
+            result.lastLocation?.let {
+                lastLocation = it
+                locationForwarder?.offer(it)
+            }
         }
     }
     private var forwardClient: AiServerClient? = null
@@ -253,8 +263,32 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
         }
         override fun onUltrasonic(distancesCm: IntArray) = monitor.onUltrasonic(distancesCm)
         override fun onStatus(message: String) = monitor.onStatus(message)
-        override fun onFall(sizeG: Float) = runOnUiThread { onFallAlert(sizeG) }
+        override fun onFall(sizeG: Float) {
+            reportCaution(sizeG)
+            runOnUiThread { onFallAlert(sizeG) }
+        }
+        override fun onObstacleAlert(distanceCm: Int) {
+            monitor.glassesWarnSonar = true
+            runOnUiThread { showObstacleAlert(distanceCm) }
+        }
+        override fun onHeading(degrees: Float, name: String) {
+            espHeading = degrees
+            espHeadingAt = SystemClock.elapsedRealtime()
+            // Turning the head should turn the dashboard arrow without waiting for the next GPS
+            // fix: resend the last position when the heading moved enough (the gate keeps it ≤ 1/s).
+            val sent = lastSentHeading
+            val diff = if (sent == null) 360f else Math.abs(((degrees - sent + 540f) % 360f) - 180f)
+            if (diff >= HEADING_RESEND_DEG) {
+                lastLocation?.let { loc ->
+                    if (locationForwarder?.offer(loc) == true) lastSentHeading = degrees
+                }
+            }
+        }
     }
+
+    /** The glasses' heading if it arrived in the last [HEADING_MAX_AGE_MS]; otherwise null. */
+    private fun freshEspHeading(): Float? =
+        espHeading?.takeIf { SystemClock.elapsedRealtime() - espHeadingAt <= HEADING_MAX_AGE_MS }
 
     /**
      * 影像來源: asks 「要用眼鏡還是手機鏡頭？」 aloud and listens for the answer, and shows the same
@@ -358,8 +392,16 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
 
     // --- Voice commands ---------------------------------------------------------------------------
 
-    /** 說話: asks 「你想去哪裡？」 first, then listens. Pressing again while it asks or listens stops it. */
+    /**
+     * 說話: asks 「你想去哪裡？」 first, then listens. Pressing again while it asks cancels; pressing
+     * again while it listens means "I'm done talking": what was said so far is recognised.
+     * (It used to cancel there too, which threw the words away and showed 語音辨識失敗 code 5.)
+     */
     private fun onTalkPressed() {
+        if (voice.listening && !talkPrompting) {
+            voice.finish()
+            return
+        }
         if (voice.listening || talkPrompting) {
             promptToken++
             talkPrompting = false
@@ -410,7 +452,13 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
             Command.DescribeScene -> describeScene()
             Command.Repeat -> navigator.repeatInstruction()
             Command.Help -> speaker.speak(getString(R.string.help))
-            is Command.Unknown -> speaker.speak("聽不懂「${cmd.text}」。${getString(R.string.help)}")
+            is Command.Unknown -> {
+                // 說話 asked 「你想去哪裡？」, so a bare answer (「便利商店」) is the destination. The
+                // recogniser often hears 「去」 as 「在」 (「去便利商店」 → 「在便利商店」): drop it.
+                val dest = CommandParser.bareDestination(text)
+                if (dest != null) navigator.navigateTo(dest, nearest = false)
+                else speaker.speak("聽不懂「${cmd.text}」。${getString(R.string.help)}")
+            }
         }
     }
 
@@ -443,6 +491,50 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
         getSystemService(Vibrator::class.java)?.vibrate(
             VibrationEffect.createWaveform(longArrayOf(0, 600, 200, 600, 200, 600), -1)
         )
+    }
+
+    /**
+     * Tells the AI server a fall happened: POST <server>/api/caution (JSON from
+     * [AiServerClient.cautionJson]). Runs on its own thread; does nothing without a server address.
+     */
+    private fun reportCaution(sizeG: Float) {
+        val url = AiServerClient.normalizeBaseUrl(aiServerUrl)
+        if (url.isEmpty()) {
+            Log.w(TAG, "Fall seen but no AI server set; /api/caution not sent")
+            return
+        }
+        val loc = lastLocation
+        val body = AiServerClient.cautionJson(
+            sizeG, System.currentTimeMillis(), loc?.latitude, loc?.longitude, freshEspHeading(),
+        ).toByteArray()
+        Thread({
+            try {
+                AiServerClient(url, readTimeoutMs = FORWARD_READ_TIMEOUT_MS).sendCaution(body)
+                Log.i(TAG, "Fall reported to $url/api/caution")
+            } catch (e: Exception) {
+                Log.w(TAG, "Fall report to /api/caution failed: ${e.message}")
+            }
+        }, "caution-upload").start()
+    }
+
+    /**
+     * The glasses' middle sonar saw something close: say 「前方有障礙物，請小心」 at once.
+     * While the microphone is open (a voice command such as 「去…」, or a question being recorded), while
+     * the app is asking the user something, or while an AI question/answer is in progress, it only
+     * vibrates: speaking would go into the microphone and cut off the prompt, so the command or
+     * question could not be understood.
+     */
+    private fun showObstacleAlert(distanceCm: Int) {
+        if (!lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return
+        Log.i(TAG, "Obstacle alert from the glasses ($distanceCm cm)")
+        val busy = monitor.paused || monitor.voiceMuted || voice.listening || talkPrompting ||
+            awaitingSource || asking
+        if (busy) {
+            getSystemService(Vibrator::class.java)?.vibrate(VibrationEffect.createOneShot(300, 255))
+            return
+        }
+        setStatus(getString(R.string.obstacle_warning) + if (distanceCm > 0) "（$distanceCm 公分）" else "")
+        speaker.speak(getString(R.string.obstacle_warning), Speaker.Priority.URGENT)
     }
 
     private fun describeScene() {
@@ -694,6 +786,36 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
         startLocationUpload(client)
     }
 
+    @Volatile private var locationUsesTelemetry = false
+    @Volatile private var lastSentHeading: Float? = null
+    private var addressCache: Pair<Location, String>? = null
+
+    /**
+     * Street address for /api/telemetry (the server requires one). Looked up again only after
+     * moving [ADDRESS_REFRESH_M]; falls back to the coordinates when there is no geocoder or network.
+     * Runs on the location upload thread.
+     */
+    private fun addressFor(loc: Location): String {
+        addressCache?.let { (at, text) -> if (at.distanceTo(loc) < ADDRESS_REFRESH_M) return text }
+        val text = try {
+            @Suppress("DEPRECATION")
+            Geocoder(this, java.util.Locale.TAIWAN).getFromLocation(loc.latitude, loc.longitude, 1)
+                ?.firstOrNull()?.getAddressLine(0).orEmpty()
+        } catch (e: Exception) {
+            Log.d(TAG, "Geocoder failed: ${e.message}")
+            ""
+        }
+        val result = text.ifBlank { "%.6f, %.6f".format(java.util.Locale.US, loc.latitude, loc.longitude) }
+        addressCache = loc to result
+        return result
+    }
+
+    /** The phone's battery 0–100 (the server's telemetry requires a value). */
+    private fun phoneBatteryPercent(): Int =
+        getSystemService(BatteryManager::class.java)
+            ?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
+            ?.takeIf { it in 0..100 } ?: 100
+
     /** Sends the phone's GPS position to /api/location about every [LOCATION_EVERY_MS]. */
     @SuppressLint("MissingPermission") // checked just below; requested at startup
     private fun startLocationUpload(client: AiServerClient) {
@@ -704,12 +826,25 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
         val executor = Executors.newSingleThreadExecutor()
         locationExecutor = executor
         locationForwarder = FrameForwarder(
-            encode = { AiServerClient.locationJson(it.latitude, it.longitude).toByteArray() },
-            upload = { client.sendLocationJson(it) },
+            // With the glasses' heading: /api/telemetry (the dashboard's map arrow turns with it).
+            // Without (glasses not connected): /api/location as before. encode and upload run
+            // back to back on this one executor, so the path chosen in encode is the one used.
+            encode = { loc ->
+                val heading = freshEspHeading()
+                locationUsesTelemetry = heading != null
+                if (heading != null) {
+                    AiServerClient.telemetryJson(
+                        loc.latitude, loc.longitude, addressFor(loc), heading, phoneBatteryPercent(),
+                    ).toByteArray()
+                } else {
+                    AiServerClient.locationJson(loc.latitude, loc.longitude).toByteArray()
+                }
+            },
+            upload = { if (locationUsesTelemetry) client.sendTelemetryJson(it) else client.sendLocationJson(it) },
             executor = executor,
             nowMs = SystemClock::elapsedRealtime,
-            // A fix can arrive slightly early; 2.5 s keeps the pace near one every 3 s.
-            gate = UploadGate(minIntervalMs = LOCATION_MIN_INTERVAL_MS),
+            // At most once a second: GPS fixes (every ~3 s) plus resends when the glasses turn.
+            gate = UploadGate(minIntervalMs = HEADING_MIN_INTERVAL_MS),
             onError = { Log.d(TAG, "Location upload failed: ${it.message}") },
         )
         val request = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, LOCATION_EVERY_MS)
@@ -775,6 +910,12 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
         private const val LIVE_BOXES_MAX_AGE_MS = 1_000L
         private const val LOCATION_EVERY_MS = 3_000L
         private const val LOCATION_MIN_INTERVAL_MS = 2_500L
+        /** The glasses send their heading twice a second; older than this means the link is gone. */
+        private const val HEADING_MAX_AGE_MS = 3_000L
+        private const val ADDRESS_REFRESH_M = 30f
+        /** Heading change that resends the position, and the fastest rate it may go out at. */
+        private const val HEADING_RESEND_DEG = 5f
+        private const val HEADING_MIN_INTERVAL_MS = 1_000L
         private const val ANDROID_17 = 37
         private const val PERMISSION_LOCAL_NETWORK = "android.permission.ACCESS_LOCAL_NETWORK"
     }

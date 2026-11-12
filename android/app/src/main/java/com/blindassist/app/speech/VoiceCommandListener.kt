@@ -1,11 +1,13 @@
 package com.blindassist.app.speech
 
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.speech.RecognitionListener
+import android.speech.RecognitionService
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 
@@ -15,7 +17,7 @@ import android.speech.SpeechRecognizer
  * Must be created and used on the main thread.
  */
 class VoiceCommandListener(
-    context: Context,
+    private val context: Context,
     private val callback: Callback,
 ) {
     interface Callback {
@@ -24,8 +26,29 @@ class VoiceCommandListener(
         fun onFailure(message: String)
     }
 
-    private val recognizer: SpeechRecognizer? =
-        if (SpeechRecognizer.isRecognitionAvailable(context)) SpeechRecognizer.createSpeechRecognizer(context) else null
+    private var recognizer: SpeechRecognizer? = createRecognizer()
+
+    /**
+     * Prefers the Google app's (online) recogniser. On some phones the default is Google's on-device
+     * "Speech Recognition & Synthesis" (com.google.android.tts), which fails with ERROR_CLIENT (5)
+     * when its zh-TW language pack is not downloaded (logcat: SodaSpeechRecognizer "Failed to get
+     * language pack of required locale: error 12"). Falls back to the phone's default.
+     */
+    private fun createRecognizer(): SpeechRecognizer? {
+        if (!SpeechRecognizer.isRecognitionAvailable(context)) return null
+        val google = try {
+            context.packageManager
+                .queryIntentServices(Intent(RecognitionService.SERVICE_INTERFACE), 0)
+                .map { it.serviceInfo }
+                .firstOrNull { it.packageName == GOOGLE_APP }
+                ?.let { ComponentName(it.packageName, it.name) }
+        } catch (e: Exception) {
+            null
+        }
+        android.util.Log.i("ClearPath", "Speech recognizer: ${google ?: "phone default"}")
+        return if (google != null) SpeechRecognizer.createSpeechRecognizer(context, google)
+        else SpeechRecognizer.createSpeechRecognizer(context)
+    }
 
     var listening = false
         private set
@@ -33,8 +56,7 @@ class VoiceCommandListener(
     private val handler = Handler(Looper.getMainLooper())
     private var retriesLeft = 0
 
-    init {
-        recognizer?.setRecognitionListener(object : RecognitionListener {
+    private val listener: RecognitionListener = object : RecognitionListener {
             override fun onReadyForSpeech(params: Bundle?) {}
             override fun onBeginningOfSpeech() {}
             override fun onRmsChanged(rmsdB: Float) {}
@@ -61,9 +83,15 @@ class VoiceCommandListener(
             }
 
             override fun onError(error: Int) {
+                android.util.Log.w("ClearPath", "Speech recognizer error $error (retries left $retriesLeft, listening $listening)")
+                // After cancel() the recogniser still reports ERROR_CLIENT (5); the user stopped it on
+                // purpose, so there is nothing to say.
+                if (!listening) return
                 if (listening && VoiceRetryPolicy.shouldRetry(error, retriesLeft)) {
                     retriesLeft--
-                    scheduleRetry()
+                    // ERROR_CLIENT usually means the recogniser itself is stuck (e.g. after being cut
+                    // off by other audio); cancelling it is not enough, a fresh one is needed.
+                    scheduleRetry(fresh = error == SpeechRecognizer.ERROR_CLIENT)
                     return
                 }
                 setListening(false)
@@ -73,11 +101,15 @@ class VoiceCommandListener(
                         SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "語音辨識需要網路連線"
                         SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "需要麥克風權限"
                         SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "語音辨識忙碌中，請稍後再試"
-                        else -> "語音辨識失敗，請再試一次"
+                        // The code tells which failure it was (e.g. 5 client, 11 server disconnected).
+                        else -> "語音辨識失敗（代碼 $error），請再試一次"
                     }
                 )
             }
-        })
+        }
+
+    init {
+        recognizer?.setRecognitionListener(listener)
     }
 
     fun start() {
@@ -86,6 +118,17 @@ class VoiceCommandListener(
         retriesLeft = VoiceRetryPolicy.MAX_RETRIES
         setListening(true)
         r.startListening(buildIntent())
+    }
+
+    /**
+     * The user says they have finished talking (pressed the button again): stop recording and
+     * recognise what was said so far. Unlike [cancel], the result still arrives via onText.
+     */
+    fun finish() {
+        if (!listening) return
+        retriesLeft = 0
+        handler.removeCallbacksAndMessages(null)
+        recognizer?.stopListening()
     }
 
     fun cancel() {
@@ -108,12 +151,21 @@ class VoiceCommandListener(
     }
 
     /** Restart listening after a short pause; the button keeps showing 「聆聽中…」 meanwhile. */
-    private fun scheduleRetry() {
+    private fun scheduleRetry(fresh: Boolean = false) {
         handler.removeCallbacksAndMessages(null)
-        recognizer?.cancel()
+        if (fresh) {
+            recognizer?.destroy()
+            recognizer = createRecognizer()?.also { it.setRecognitionListener(listener) }
+        } else {
+            recognizer?.cancel()
+        }
         handler.postDelayed({
             if (listening) recognizer?.startListening(buildIntent())
         }, VoiceRetryPolicy.RETRY_DELAY_MS)
+    }
+
+    private companion object {
+        const val GOOGLE_APP = "com.google.android.googlequicksearchbox"
     }
 
     private fun setListening(value: Boolean) {

@@ -21,6 +21,17 @@ object Esp32Protocol {
     const val TYPE_FALL = 0x20
     /** MPU6050 x, y in g (2 × float32 LE), sent about 10 times a second; also keeps the link alive. */
     const val TYPE_IMU = 0x21
+    /** The middle sonar saw something close (esp32-cam firmware). Payload: uint16 LE distance in cm. */
+    const val TYPE_OBSTACLE = 0x22
+    /**
+     * Facing direction from the glasses' compass (esp32-cam firmware), about twice a second.
+     * Payload: float32 LE degrees (0 = north, 90 = east, 180 = south, 270 = west) + uint8 index
+     * into [DIRECTIONS].
+     */
+    const val TYPE_HEADING = 0x23
+
+    /** North, east, south, west, as the glasses number them in [TYPE_HEADING]. */
+    val DIRECTIONS = arrayOf("北", "東", "南", "西")
 
     const val MAX_PAYLOAD = 512 * 1024
     const val NO_ECHO = 0xFFFF
@@ -34,6 +45,28 @@ object Esp32Protocol {
             ((payload[2].toInt() and 0xFF) shl 16) or ((payload[3].toInt() and 0xFF) shl 24)
         return Float.fromBits(bits).takeIf { it.isFinite() && it >= 0f } ?: 0f
     }
+
+    private fun le32(p: ByteArray, at: Int): Int =
+        (p[at].toInt() and 0xFF) or ((p[at + 1].toInt() and 0xFF) shl 8) or
+            ((p[at + 2].toInt() and 0xFF) shl 16) or ((p[at + 3].toInt() and 0xFF) shl 24)
+
+    /** Distance in a [TYPE_OBSTACLE] payload in cm; -1 when the payload carries none. */
+    fun decodeObstacle(payload: ByteArray): Int {
+        if (payload.size < 2) return -1
+        val v = (payload[0].toInt() and 0xFF) or ((payload[1].toInt() and 0xFF) shl 8)
+        return if (v == NO_ECHO) -1 else v
+    }
+
+    /** Heading in degrees (0 until 360) from a [TYPE_HEADING] payload; null when it is unusable. */
+    fun decodeHeading(payload: ByteArray): Float? {
+        if (payload.size < 4) return null
+        val deg = Float.fromBits(le32(payload, 0))
+        if (!deg.isFinite()) return null
+        return ((deg % 360f) + 360f) % 360f
+    }
+
+    /** 北 / 東 / 南 / 西 for a heading in degrees (nearest of the four). */
+    fun directionName(degrees: Float): String = DIRECTIONS[(((degrees + 45f) / 90f).toInt() % 4 + 4) % 4]
 
     /** Decodes uint16 little-endian centimetre readings; NO_ECHO becomes -1. */
     fun decodeUltrasonic(payload: ByteArray): IntArray {

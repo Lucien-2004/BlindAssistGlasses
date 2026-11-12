@@ -64,4 +64,13 @@ class CommandParserTest {
     fun englishThatIsNotNavigation() {
         assertEquals(Command.Unknown("what is this"), CommandParser.parse("what is this"))
     }
+
+    @Test
+    fun bareAnswerToWhereToGoIsTheDestination() {
+        org.junit.Assert.assertEquals("便利商店", com.blindassist.app.speech.CommandParser.bareDestination("在便利商店"))
+        org.junit.Assert.assertEquals("便利商店", com.blindassist.app.speech.CommandParser.bareDestination("便利商店。"))
+        org.junit.Assert.assertEquals("在", com.blindassist.app.speech.CommandParser.bareDestination("在"))
+        org.junit.Assert.assertNull(com.blindassist.app.speech.CommandParser.bareDestination("  "))
+        org.junit.Assert.assertNull(com.blindassist.app.speech.CommandParser.bareDestination("what is this"))
+    }
 }

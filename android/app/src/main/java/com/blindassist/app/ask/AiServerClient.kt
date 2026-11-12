@@ -19,7 +19,9 @@ import java.util.Locale
  *   POST /api/videoframe  image/jpeg → {"status": true}   (stores the "last frame")
  *   POST /api/recognize   audio/wav  → audio/wav           (Whisper → Gemma on last frame → Piper)
  *     with Accept: application/x-ndjson the server streams one WAV per sentence instead (see [askStreaming])
- *   POST /api/location    JSON       → {"status": true}   (phone GPS for the family dashboard)
+ *   POST /api/location    JSON       → {"status": true}   (phone GPS + the glasses' compass heading)
+ *   POST /api/telemetry   JSON       → {"status": true}   (position + the glasses' heading; the map arrow)
+ *   POST /api/caution     JSON       → (any 2xx)          (the glasses saw a fall; see [cautionJson])
  *
  * Blocking; call from a background thread. Every failure becomes an [AiServerException] whose
  * [AiServerException.userMessage] can be spoken to the user as is.
@@ -101,6 +103,19 @@ class AiServerClient(
     /** Same as [sendLocation], with a body already built by [locationJson]. */
     fun sendLocationJson(body: ByteArray) {
         post("/api/location", "application/json", body)
+    }
+
+    /**
+     * Position plus the glasses' compass heading: POST /api/telemetry. The server stores it as the
+     * latest location (the dashboard's map arrow turns with `heading`); body from [telemetryJson].
+     */
+    fun sendTelemetryJson(body: ByteArray) {
+        post("/api/telemetry", "application/json", body)
+    }
+
+    /** Tells the server the user may have fallen: POST /api/caution with a body from [cautionJson]. */
+    fun sendCaution(body: ByteArray) {
+        post("/api/caution", "application/json", body)
     }
 
     /** Sends the recorded question; returns the spoken answer as WAV bytes. */
@@ -249,14 +264,91 @@ class AiServerClient(
             return s
         }
 
-        /** Body for POST /api/location; field names follow the unified server's SharedProtocol/API.md. */
-        fun locationJson(latitude: Double, longitude: Double): String =
-            String.format(
+        /**
+         * Body for POST /api/location; field names follow the unified server's SharedProtocol/API.md.
+         * [headingDeg] is the glasses' (ESP32) compass, never the phone's; left out when unknown.
+         */
+        fun locationJson(latitude: Double, longitude: Double, headingDeg: Float? = null): String {
+            val base = String.format(Locale.US, "{\"latitude\":%.7f,\"longitude\":%.7f", latitude, longitude)
+            val heading = headingDeg?.let {
+                String.format(
+                    Locale.US,
+                    ",\"heading\":%.1f,\"direction\":\"%s\",\"headingSource\":\"esp32\"",
+                    it,
+                    com.blindassist.app.camera.Esp32Protocol.directionName(it),
+                )
+            }.orEmpty()
+            return "$base$heading,\"source\":\"android-app\"}"
+        }
+
+        /**
+         * Body for POST /api/telemetry (Backend/places_server.py): address, heading [0, 360) and
+         * battery 0–100 are all required there; the server works out the 8-way direction itself.
+         * [headingDeg] is the glasses' (ESP32) compass, never the phone's.
+         */
+        fun telemetryJson(
+            latitude: Double,
+            longitude: Double,
+            address: String,
+            headingDeg: Float,
+            batteryPercent: Int,
+        ): String {
+            val heading = ((headingDeg % 360f) + 360f) % 360f
+            val safeHeading = if (heading >= 360f) 0f else heading
+            val addr = address.trim().ifEmpty { String.format(Locale.US, "%.6f, %.6f", latitude, longitude) }
+            return String.format(
                 Locale.US,
-                "{\"latitude\":%.7f,\"longitude\":%.7f,\"source\":\"android-app\"}",
-                latitude,
-                longitude,
+                "{\"latitude\":%.7f,\"longitude\":%.7f,\"address\":%s,\"heading\":%.1f," +
+                    "\"battery\":%d,\"source\":\"android-app\"}",
+                latitude, longitude, jsonQuote(addr.take(500)), safeHeading, batteryPercent.coerceIn(0, 100),
             )
+        }
+
+        /** A JSON string literal for [s]. */
+        fun jsonQuote(s: String): String {
+            val out = StringBuilder("\"")
+            for (c in s) {
+                when {
+                    c == '"' -> out.append("\\\"")
+                    c == '\\' -> out.append("\\\\")
+                    c == '\n' -> out.append("\\n")
+                    c == '\r' -> out.append("\\r")
+                    c == '\t' -> out.append("\\t")
+                    c < ' ' -> out.append(String.format(Locale.US, "\\u%04x", c.code))
+                    else -> out.append(c)
+                }
+            }
+            return out.append('"').toString()
+        }
+
+        /**
+         * Body for POST /api/caution when the glasses report a fall, e.g.
+         * `{"event":"fall","message":"使用者可能跌倒","sizeG":0.85,"time":1763000000000,
+         *   "latitude":24.9907820,"longitude":121.3465250,"heading":92.0,"direction":"東",
+         *   "source":"android-app","sensor":"esp32"}`.
+         * Position and heading are null when not known yet.
+         */
+        fun cautionJson(
+            sizeG: Float,
+            timeMs: Long,
+            latitude: Double?,
+            longitude: Double?,
+            headingDeg: Float?,
+        ): String {
+            val lat = latitude?.let { String.format(Locale.US, "%.7f", it) } ?: "null"
+            val lng = longitude?.let { String.format(Locale.US, "%.7f", it) } ?: "null"
+            val heading = headingDeg?.let { String.format(Locale.US, "%.1f", it) } ?: "null"
+            val direction = headingDeg?.let {
+                "\"" + com.blindassist.app.camera.Esp32Protocol.directionName(it) + "\""
+            } ?: "null"
+            return String.format(
+                Locale.US,
+                "{\"event\":\"fall\",\"message\":\"使用者可能跌倒\",\"sizeG\":%.2f,\"time\":%d," +
+                    "\"latitude\":%s,\"longitude\":%s,\"heading\":%s,\"direction\":%s," +
+                    "\"source\":\"android-app\",\"sensor\":\"esp32\"}",
+                sizeG, timeMs, lat, lng, heading, direction,
+            )
+        }
 
         /**
          * One line of the streamed answer, e.g.

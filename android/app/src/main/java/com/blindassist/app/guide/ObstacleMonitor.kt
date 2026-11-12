@@ -57,6 +57,13 @@ class ObstacleMonitor(
      */
     @Volatile var voiceMuted = false
 
+    /**
+     * True once the glasses themselves send obstacle alerts (esp32-cam firmware, 「前方有障礙物，請小心」
+     * every ≥ 3 s). Sonar-only warnings from here are then left out so the same obstacle is not
+     * announced twice; obstacles the camera recognised (e.g. 「前方1.2公尺有椅子」) are still spoken.
+     */
+    @Volatile var glassesWarnSonar = false
+
     override fun onFrame(frame: Bitmap) {
         pending.set(frame)
         schedule()
@@ -120,7 +127,8 @@ class ObstacleMonitor(
         lastObstacles = obstacles
         recent.update(obstacles, now())
         if (!paused) {
-            announcer.evaluate(obstacles, now())?.let {
+            val toAnnounce = if (glassesWarnSonar) obstacles.filter { it.box != null } else obstacles
+            announcer.evaluate(toAnnounce, now())?.let {
                 if (voiceMuted) {
                     if (it.urgent) listener.onUrgentWhileMuted()
                 } else if (it.urgent) speaker.speak(it.text, Speaker.Priority.URGENT)

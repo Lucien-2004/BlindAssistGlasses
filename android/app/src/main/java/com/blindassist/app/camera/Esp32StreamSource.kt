@@ -1,7 +1,9 @@
 package com.blindassist.app.camera
 
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Matrix
 import java.io.Closeable
 import java.io.IOException
 import java.io.InputStream
@@ -24,6 +26,8 @@ class Esp32Connection(val input: InputStream, private val closeable: Closeable) 
 class Esp32StreamSource(
     private val connector: Esp32Connector,
     private val label: String,
+    /** Turn the glasses' frames upright (their camera is mounted on its side, see [orient]). */
+    private val upright: Boolean = false,
 ) : FrameSource {
 
     @Volatile private var running = false
@@ -57,6 +61,7 @@ class Esp32StreamSource(
                         when (packet.type) {
                             Esp32Protocol.TYPE_JPEG_LEFT ->
                                 BitmapFactory.decodeByteArray(packet.payload, 0, packet.payload.size)
+                                    ?.let { if (upright) orient(it) else it }
                                     ?.let(sink::onFrame)
                             Esp32Protocol.TYPE_ULTRASONIC ->
                                 sink.onUltrasonic(Esp32Protocol.decodeUltrasonic(packet.payload))
@@ -89,6 +94,21 @@ class Esp32StreamSource(
 
     companion object {
         const val DEFAULT_TCP_PORT = 8888
+
+        /**
+         * Fixed orientation for the glasses' camera, which sits on its side: turn 90° clockwise, then
+         * mirror left↔right (turning alone left the picture mirrored). Done before YOLO, the screen
+         * and the server, so all three see it upright.
+         */
+        fun orient(frame: Bitmap): Bitmap {
+            val m = Matrix().apply {
+                postRotate(90f)
+                postScale(-1f, 1f)
+            }
+            val out = Bitmap.createBitmap(frame, 0, 0, frame.width, frame.height, m, true)
+            if (out !== frame) frame.recycle()
+            return out
+        }
         const val RECONNECT_DELAY_MS = 500L
 
         /**
@@ -112,7 +132,7 @@ class Esp32StreamSource(
                     throw e
                 }
                 Esp32Connection(socket.getInputStream(), socket)
-            }, if (auto) "Wi-Fi 自動" else "Wi-Fi $host")
+            }, if (auto) "Wi-Fi 自動" else "Wi-Fi $host", upright = true)
         }
     }
 }

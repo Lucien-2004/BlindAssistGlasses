@@ -29,14 +29,21 @@ class Navigator(
     private val scope: CoroutineScope,
     /** Places saved on the family dashboard, checked before Google; null to skip. */
     private val savedPlaces: SavedPlaceResolver? = null,
+    /** The glasses' compass (0 = north), or null; turns 「往南」 into 「往前／右／後／左」. */
+    private val heading: () -> Float? = { null },
     private val onStatus: (String) -> Unit,
 ) {
+    /** What to say for [step]: compass words replaced by directions relative to the wearer. */
+    private fun spoken(step: RouteStep) = RelativeDirection.localize(step.instruction, step, heading())
+
     private val fused = LocationServices.getFusedLocationProviderClient(context.applicationContext)
     private var progress: RouteProgress? = null
     private var destination: Place? = null
     private var job: Job? = null
     private var rerouting = false
     private var updatesActive = false
+    private var lastHere: LatLng? = null
+    private var reminderJob: Job? = null
 
     val isNavigating get() = progress != null
 
@@ -81,6 +88,8 @@ class Navigator(
 
     fun stop(announce: Boolean = true) {
         job?.cancel()
+        reminderJob?.cancel()
+        reminderJob = null
         progress = null
         destination = null
         if (updatesActive) {
@@ -93,28 +102,53 @@ class Navigator(
 
     fun repeatInstruction() {
         val p = progress ?: return say("目前沒有在導航")
-        say(p.currentStep.instruction)
+        say(spoken(p.currentStep))
     }
 
     private suspend fun startRoute(place: Place, from: LatLng, announce: Boolean) {
         val route = withContext(Dispatchers.IO) { maps.walkingRoute(from, place.location) }
         progress = RouteProgress(route)
-        val first = route.steps.first().instruction
+        val first = spoken(route.steps.first())
         if (announce) {
             say("開始導航到${place.name}，全程約${route.distanceMeters}公尺。$first")
         } else {
             say("已重新規劃路線。$first")
         }
         onStatus("導航中：${place.name}（${route.distanceMeters} 公尺）\n$first")
+        lastHere = from
         requestUpdates()
+        startReminders()
+    }
+
+    /**
+     * Every [REMINDER_EVERY_MS] while navigating: which way to walk now, relative to where the
+     * glasses face (「往前走，還有80公尺」). Low priority, so it never cuts off other speech and is
+     * skipped while the microphone is open. Needs the glasses' heading; silent without it.
+     */
+    private fun startReminders() {
+        reminderJob?.cancel()
+        reminderJob = scope.launch {
+            while (true) {
+                kotlinx.coroutines.delay(REMINDER_EVERY_MS)
+                val p = progress ?: break
+                val here = lastHere ?: continue
+                val step = p.currentStep
+                val left = Geo.distanceM(here, step.end).toInt()
+                RelativeDirection.reminder(here, step, heading(), left)?.let {
+                    speaker.speak(it, Speaker.Priority.LOW)
+                }
+            }
+        }
     }
 
     private fun onLocation(location: Location) {
+        lastHere = LatLng(location.latitude, location.longitude)
         val p = progress ?: return
         when (val event = p.update(LatLng(location.latitude, location.longitude))) {
             is RouteProgress.Event.NextStep -> {
-                say("接下來，${event.step.instruction}")
-                onStatus("導航中：${destination?.name}\n${event.step.instruction}")
+                val text = spoken(event.step)
+                say("接下來，$text")
+                onStatus("導航中：${destination?.name}\n$text")
             }
             RouteProgress.Event.Arrived -> {
                 say("已抵達${destination?.name ?: "目的地"}附近")
@@ -160,6 +194,10 @@ class Navigator(
         } catch (_: SecurityException) {
             cont.resume(null)
         }
+    }
+
+    private companion object {
+        const val REMINDER_EVERY_MS = 5_000L
     }
 
     private fun say(text: String) {

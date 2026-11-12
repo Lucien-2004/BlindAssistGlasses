@@ -35,7 +35,7 @@ static const int SONAR_ECHO[SONAR_COUNT] = {-1, 44, -1};
 // Vat lai gan hon OBSTACLE_CM -> bao "co chuong ngai vat truoc mat ban, hay can than"
 // va gui goi OBSTACLE (0x22) cho app -> app noi 「前方有障礙物，請小心」.
 // Hai lan bao cach nhau it nhat OBSTACLE_REPEAT_MS (vat van con gan thi nhac lai sau chung do).
-#define OBSTACLE_CM          50 
+#define OBSTACLE_CM          100
 #define OBSTACLE_REPEAT_MS   3000   // it nhat 3 s giua hai lan bao
 
 // ---- I2C: MPU6050 + la ban (SDA D4 = GPIO5, SCL D5 = GPIO6; diedao thu GPIO4/5 truoc) ------

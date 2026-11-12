@@ -171,7 +171,10 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
         }
         monitor = ObstacleMonitor(detector, speaker, this)
         val savedPlaces = SavedPlaceResolver({ AiServerClient.normalizeBaseUrl(aiServerUrl) })
-        navigator = Navigator(this, MapsClient(this, BuildConfig.MAPS_API_KEY), speaker, lifecycleScope, savedPlaces) { msg ->
+        navigator = Navigator(
+            this, MapsClient(this, BuildConfig.MAPS_API_KEY), speaker, lifecycleScope, savedPlaces,
+            heading = { freshEspHeading() },
+        ) { msg ->
             runOnUiThread { statusText.text = msg }
         }
         voice = VoiceCommandListener(this, this)
@@ -509,8 +512,8 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
         ).toByteArray()
         Thread({
             try {
-                AiServerClient(url, readTimeoutMs = FORWARD_READ_TIMEOUT_MS).sendCaution(body)
-                Log.i(TAG, "Fall reported to $url/api/caution")
+                val reply = AiServerClient(url, readTimeoutMs = FORWARD_READ_TIMEOUT_MS).sendCaution(body)
+                Log.i(TAG, "Fall reported to $url/api/caution, server replied: $reply")
             } catch (e: Exception) {
                 Log.w(TAG, "Fall report to /api/caution failed: ${e.message}")
             }

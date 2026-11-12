@@ -114,9 +114,9 @@ class AiServerClient(
     }
 
     /** Tells the server the user may have fallen: POST /api/caution with a body from [cautionJson]. */
-    fun sendCaution(body: ByteArray) {
-        post("/api/caution", "application/json", body)
-    }
+    /** Returns the server's reply (for the log), so a wrong route that still answers 2xx shows up. */
+    fun sendCaution(body: ByteArray): String =
+        post("/api/caution", "application/json", body).toString(Charsets.UTF_8).take(300)
 
     /** Sends the recorded question; returns the spoken answer as WAV bytes. */
     fun ask(wav: ByteArray): ByteArray {

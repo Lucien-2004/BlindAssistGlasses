@@ -10,7 +10,7 @@ server's own code with fake models. Not yet tested with the real GPU server (Whi
 ## 1. Architecture
 
 ```
-Glasses (XIAO ESP32S3) ──Wi-Fi TCP 8888──▶ Android app ──HTTP──▶ AI server (laptop, port 8765)
+Glasses (XIAO ESP32S3) ──Wi-Fi TCP 8888──▶ Android app ──HTTP──▶ server (laptop, `unified_server.py`, port 8787)
                                               ▲                    Whisper → Gemma (with image) → Piper
                                               └──── answer (WAV) ──┘
 ```
@@ -30,6 +30,12 @@ When the user presses **「問問題」 (Ask)**, hears a beep, and speaks (e.g. 
 | 2 | `POST /api/recognize` | `audio/wav`: 16 kHz, mono, 16-bit PCM, 0.5–8 s | `200`, `audio/wav` (the spoken answer) |
 
 - Step 1 always runs right before step 2, so `/api/recognize` always has a fresh "last frame".
+- **Frames for the web frontend:** whenever an AI server is set and the app is open, it also sends the newest frame
+  to `POST /api/videoframe` as frames arrive (up to 30 per second, scaled to 320 px wide; the glasses give ~10),
+  so `GET /api/image` shows a live view, and the phone's GPS
+  position to `POST /api/location` every 3 s (`{"latitude", "longitude", "source": "android-app"}`); the glasses have no GPS.
+  At most one upload is in flight (newer frames replace older ones instead of queueing); after a failure it waits 2 s;
+  failures are only logged, never spoken. See `ask/FrameForwarder.kt`.
 - The app plays the returned WAV with Android `MediaPlayer` (Piper's 22.05 kHz mono WAV works).
 - Recording stops automatically when the user stops talking (or after 7 s).
 
@@ -41,7 +47,7 @@ When the user presses **「問問題」 (Ask)**, hears a beep, and speaks (e.g. 
 | Read timeout | 90 s (the first question after server start also loads the models) |
 | User cancels | the app closes the HTTP connection; the server may log a broken pipe, which is harmless |
 
-While waiting, the app says 「還在分析，請稍等」 ("still analysing") every 10 s.
+While waiting, the app says 「還在分析，請稍等」 ("still analysing") every 5 s, and only urgent obstacle warnings (closer than 1 m) interrupt until the answer has played.
 
 ### Error handling
 

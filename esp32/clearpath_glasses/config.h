@@ -23,6 +23,9 @@
 #define TARGET_FPS     10
 #define JPEG_QUALITY   12     // 0–63, lower = better quality / bigger frames (~8–15 KB at QVGA)
 #define FRAME_SIZE     FRAMESIZE_QVGA  // 320×240, per the README spec
+// A send that makes no progress for this long means the phone is really gone. Shorter stalls
+// (Wi-Fi hiccups while the wearer turns their head) are waited out instead of dropping the link.
+#define SEND_STALL_MS  3000
 
 // ---- Ultrasonic sensors (left → centre → right) --------------------------------------------
 // Use 3.3 V-compatible modules (HC-SR04P, RCWL-1601, US-100 in pulse mode). A classic 5 V

@@ -100,10 +100,29 @@ class AskLogicTest {
 
     @Test
     fun bareIpGetsSchemeAndDefaultPort() {
-        assertEquals("http://192.168.43.20:8765", AiServerClient.normalizeBaseUrl(" 192.168.43.20 "))
+        assertEquals("http://192.168.43.20:8787", AiServerClient.normalizeBaseUrl(" 192.168.43.20 "))
         assertEquals("http://192.168.43.20:9000", AiServerClient.normalizeBaseUrl("192.168.43.20:9000/"))
         assertEquals("http://laptop.local:8765", AiServerClient.normalizeBaseUrl("http://laptop.local:8765/"))
         assertEquals("", AiServerClient.normalizeBaseUrl("  "))
+    }
+
+    @Test
+    fun locationBodyMatchesTheUnifiedServerApi() {
+        assertEquals(
+            "{\"latitude\":24.9907820,\"longitude\":121.3465250,\"source\":\"android-app\"}",
+            AiServerClient.locationJson(24.990782, 121.346525),
+        )
+        // Decimal point, never a comma, whatever the phone's language.
+        val saved = java.util.Locale.getDefault()
+        try {
+            java.util.Locale.setDefault(java.util.Locale.GERMANY)
+            assertEquals(
+                "{\"latitude\":-1.5000000,\"longitude\":2.2500000,\"source\":\"android-app\"}",
+                AiServerClient.locationJson(-1.5, 2.25),
+            )
+        } finally {
+            java.util.Locale.setDefault(saved)
+        }
     }
 
     @Test

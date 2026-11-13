@@ -3,16 +3,20 @@ package com.blindassist.app.ask
 import java.io.IOException
 import java.net.ConnectException
 import java.net.HttpURLConnection
+import java.net.InetSocketAddress
 import java.net.NoRouteToHostException
+import java.net.Socket
 import java.net.SocketTimeoutException
 import java.net.URL
 import java.net.UnknownHostException
+import java.util.Locale
 
 /**
- * Talks to the AI server in the BlindAssistDevice repo (AiServer/test.py, port 8765), using its
- * existing API unchanged:
+ * Talks to the server in the BlindAssistDevice repo (unified_server.py, port 8787; the older
+ * AiServer/test.py on 8765 still works if the port is typed), using its existing API unchanged:
  *   POST /api/videoframe  image/jpeg → {"status": true}   (stores the "last frame")
  *   POST /api/recognize   audio/wav  → audio/wav           (Whisper → Gemma on last frame → Piper)
+ *   POST /api/location    JSON       → {"status": true}   (phone GPS for the family dashboard)
  *
  * Blocking; call from a background thread. Every failure becomes an [AiServerException] whose
  * [AiServerException.userMessage] can be spoken to the user as is.
@@ -39,6 +43,61 @@ class AiServerClient(
 
     fun sendFrame(jpeg: ByteArray) {
         post("/api/videoframe", "image/jpeg", jpeg)
+    }
+
+    /**
+     * Same as [sendFrame], for the live view (up to 30 a second). HttpURLConnection sends the headers
+     * and the body as separate packets, and with Nagle's algorithm plus the server's delayed ACK
+     * every upload then stalls ~40 ms (measured: 44 ms each vs. <1 ms server time), capping the
+     * live view near 15 FPS. Here the request goes out in one write with TCP_NODELAY.
+     * Plain http only; anything else falls back to [sendFrame].
+     */
+    fun sendLiveFrame(jpeg: ByteArray) {
+        val url = try { URL("$baseUrl/api/videoframe") } catch (e: Exception) {
+            throw AiServerException(MSG_BAD_URL, "bad url $baseUrl", e)
+        }
+        if (!url.protocol.equals("http", ignoreCase = true)) return sendFrame(jpeg)
+        val port = if (url.port == -1) 80 else url.port
+        val head = ("POST ${url.path} HTTP/1.1\r\n" +
+            "Host: ${url.host}:$port\r\n" +
+            "Content-Type: image/jpeg\r\n" +
+            "Content-Length: ${jpeg.size}\r\n" +
+            "Connection: close\r\n\r\n").toByteArray(Charsets.US_ASCII)
+        try {
+            Socket().use { socket ->
+                socket.tcpNoDelay = true
+                socket.soTimeout = readTimeoutMs
+                socket.connect(InetSocketAddress(url.host, port), connectTimeoutMs)
+                val out = socket.getOutputStream()
+                out.write(head + jpeg)
+                out.flush()
+                val response = socket.getInputStream().readBytes()   // server closes when done
+                val statusLine = String(response, Charsets.ISO_8859_1).substringBefore("\r\n")
+                val code = statusLine.split(' ').getOrNull(1)?.toIntOrNull()
+                    ?: throw AiServerException(MSG_FAILED, "bad response: $statusLine")
+                if (code !in 200..299) {
+                    val body = String(response, Charsets.UTF_8).substringAfter("\r\n\r\n", "")
+                    throw AiServerException(messageForStatus(code, body), "HTTP $code /api/videoframe: $body")
+                }
+            }
+        } catch (e: AiServerException) {
+            throw e
+        } catch (e: IOException) {
+            throw AiServerException(MSG_UNREACHABLE, "live frame: ${e.message}", e)
+        }
+    }
+
+    /**
+     * Reports the phone's GPS position for the family dashboard: POST /api/location in the
+     * BlindAssistDevice unified server (the glasses have no GPS, so the phone sends it).
+     */
+    fun sendLocation(latitude: Double, longitude: Double) {
+        sendLocationJson(locationJson(latitude, longitude).toByteArray())
+    }
+
+    /** Same as [sendLocation], with a body already built by [locationJson]. */
+    fun sendLocationJson(body: ByteArray) {
+        post("/api/location", "application/json", body)
     }
 
     /** Sends the recorded question; returns the spoken answer as WAV bytes. */
@@ -96,7 +155,7 @@ class AiServerClient(
     }
 
     companion object {
-        const val DEFAULT_PORT = 8765
+        const val DEFAULT_PORT = 8787
 
         const val MSG_NO_URL = "還沒設定 AI 伺服器，請長按問問題設定"
         const val MSG_BAD_URL = "AI 伺服器位址格式不對"
@@ -107,7 +166,7 @@ class AiServerClient(
         const val MSG_FAILED = "AI 伺服器處理失敗，請再試一次"
 
         /**
-         * "192.168.43.20" → "http://192.168.43.20:8765"; a scheme or port typed by the user is kept.
+         * "192.168.43.20" → "http://192.168.43.20:8787"; a scheme or port typed by the user is kept.
          * Blank stays blank (= not configured).
          */
         fun normalizeBaseUrl(input: String): String {
@@ -121,6 +180,15 @@ class AiServerClient(
             }
             return s
         }
+
+        /** Body for POST /api/location; field names follow the unified server's SharedProtocol/API.md. */
+        fun locationJson(latitude: Double, longitude: Double): String =
+            String.format(
+                Locale.US,
+                "{\"latitude\":%.7f,\"longitude\":%.7f,\"source\":\"android-app\"}",
+                latitude,
+                longitude,
+            )
 
         /** Maps the server's error responses (see AiServer/test.py) to something worth saying aloud. */
         fun messageForStatus(code: Int, body: String): String = when {

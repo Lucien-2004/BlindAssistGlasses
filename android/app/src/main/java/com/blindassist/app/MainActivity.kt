@@ -1,12 +1,16 @@
 package com.blindassist.app
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.location.Location
 import android.media.AudioManager
 import android.media.ToneGenerator
 import android.os.Build
 import android.os.Bundle
+import android.os.Looper
+import android.os.SystemClock
 import android.text.InputType
 import android.util.Log
 import android.view.View
@@ -24,8 +28,11 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import com.blindassist.app.ask.AiServerClient
 import com.blindassist.app.ask.AnswerPlayer
+import com.blindassist.app.ask.FrameForwarder
+import com.blindassist.app.ask.UploadGate
 import com.blindassist.app.ask.QuestionRecorder
 import com.blindassist.app.camera.Esp32StreamSource
+import com.blindassist.app.camera.FrameSink
 import com.blindassist.app.camera.FrameSource
 import com.blindassist.app.camera.PhoneCameraSource
 import com.blindassist.app.detect.Detection
@@ -34,17 +41,26 @@ import com.blindassist.app.guide.Obstacle
 import com.blindassist.app.guide.ObstacleMonitor
 import com.blindassist.app.nav.MapsClient
 import com.blindassist.app.nav.Navigator
+import com.blindassist.app.nav.SavedPlaceResolver
 import com.blindassist.app.speech.Command
 import com.blindassist.app.speech.CommandParser
 import com.blindassist.app.speech.Speaker
 import com.blindassist.app.speech.VoiceCommandListener
 import com.blindassist.app.ui.DetectionOverlayView
+import com.blindassist.app.ui.LiveFrameAnnotator
+import com.google.android.gms.location.LocationCallback
+import com.google.android.gms.location.LocationRequest
+import com.google.android.gms.location.LocationResult
+import com.google.android.gms.location.LocationServices
+import com.google.android.gms.location.Priority
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 import kotlin.coroutines.cancellation.CancellationException
 
 class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommandListener.Callback {
@@ -78,6 +94,23 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
     /** Bumped for every new question and on cancel, so late results of an abandoned question are ignored. */
     private var askGeneration = 0
     private var pendingRecordingStart: Runnable? = null
+
+    // Keeps the AI server's last frame fresh so the team's web frontend shows a live view.
+    @Volatile private var frameForwarder: FrameForwarder<Bitmap>? = null
+    // Latest YOLO result, drawn into the live frames so the dashboard shows the same boxes.
+    @Volatile private var liveObstacles: List<Obstacle> = emptyList()
+    @Volatile private var liveObstaclesAt = 0L
+    // Same idea for the phone's GPS position (the glasses have no GPS).
+    @Volatile private var locationForwarder: FrameForwarder<Location>? = null
+    private val fusedLocation by lazy { LocationServices.getFusedLocationProviderClient(this) }
+    private val locationCallback = object : LocationCallback() {
+        override fun onLocationResult(result: LocationResult) {
+            result.lastLocation?.let { locationForwarder?.offer(it) }
+        }
+    }
+    private var forwardClient: AiServerClient? = null
+    private var forwardExecutor: ExecutorService? = null
+    private var locationExecutor: ExecutorService? = null
 
     private val prefs by lazy { getSharedPreferences("clearpath", MODE_PRIVATE) }
     private var sourceType: SourceType
@@ -118,7 +151,8 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
             null
         }
         monitor = ObstacleMonitor(detector, speaker, this)
-        navigator = Navigator(this, MapsClient(this, BuildConfig.MAPS_API_KEY), speaker, lifecycleScope) { msg ->
+        val savedPlaces = SavedPlaceResolver({ AiServerClient.normalizeBaseUrl(aiServerUrl) })
+        navigator = Navigator(this, MapsClient(this, BuildConfig.MAPS_API_KEY), speaker, lifecycleScope, savedPlaces) { msg ->
             runOnUiThread { statusText.text = msg }
         }
         voice = VoiceCommandListener(this, this)
@@ -142,6 +176,7 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
     override fun onStart() {
         super.onStart()
         ensurePermissionsAndStart()
+        startFrameForwarding()
     }
 
     private fun ensurePermissionsAndStart() {
@@ -157,6 +192,7 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
         voice.cancel()
         source?.stop()
         source = null
+        stopFrameForwarding()
         cancelQuestion()
     }
 
@@ -194,7 +230,20 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
         source = when (type) {
             SourceType.PHONE -> PhoneCameraSource(this, this, previewView)
             SourceType.WIFI -> Esp32StreamSource.wifi(this, wifiHost)
-        }.also { it.start(monitor) }
+        }.also { it.start(liveUploadingSink()) }
+    }
+
+    /**
+     * Passes frames to the obstacle monitor, and uploads each one as it arrives — before YOLO, so
+     * the live view is not limited to the detector's speed (~100 ms per frame).
+     */
+    private fun liveUploadingSink() = object : FrameSink {
+        override fun onFrame(frame: Bitmap) {
+            frameForwarder?.offer(frame)
+            monitor.onFrame(frame)
+        }
+        override fun onUltrasonic(distancesCm: IntArray) = monitor.onUltrasonic(distancesCm)
+        override fun onStatus(message: String) = monitor.onStatus(message)
     }
 
     private fun chooseSource() {
@@ -242,6 +291,8 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
 
     override fun onResult(frame: Bitmap, detections: List<Detection>, obstacles: List<Obstacle>, inferenceMs: Long) {
         latestFrame = frame
+        liveObstacles = obstacles
+        liveObstaclesAt = SystemClock.elapsedRealtime()
         overlay.update(frame, obstacles)
         perfText.post { perfText.text = "YOLO $inferenceMs ms" }
     }
@@ -371,6 +422,8 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
         val client = AiServerClient(aiServerUrl)
         askClient = client
         setStatus(getString(R.string.ask_thinking_status))
+        // From here until the answer has played, only urgent obstacle warnings interrupt.
+        monitor.urgentOnly = true
         speaker.speak(getString(R.string.ask_thinking))
         askJob = lifecycleScope.launch {
             // Silence while the model works sounds like a hang to someone who cannot see the screen.
@@ -401,6 +454,7 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
             if (generation != askGeneration || !asking) return@launch
             if (!lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
                 asking = false
+                monitor.urgentOnly = false
                 return@launch
             }
             setStatus(getString(R.string.ask_answering))
@@ -409,6 +463,7 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
             val started = answerPlayer.play(answer) {
                 if (generation == askGeneration) {
                     speaker.suppressed = false
+                    monitor.urgentOnly = false
                     asking = false
                     setStatus(getString(R.string.ask_done))
                 }
@@ -419,6 +474,7 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
 
     private fun finishAsk(message: String) {
         asking = false
+        monitor.urgentOnly = false
         setStatus(message)
         speaker.speak(message)
     }
@@ -434,6 +490,7 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
         askClient = null
         recorder.cancel()
         answerPlayer.stop()
+        monitor.urgentOnly = false
         if (asking) {
             asking = false
             setQuietForMicrophone(false)
@@ -465,10 +522,94 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
             .setPositiveButton(android.R.string.ok) { _, _ ->
                 aiServerUrl = input.text.toString().trim()
                 val url = AiServerClient.normalizeBaseUrl(aiServerUrl)
+                if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) startFrameForwarding()
                 setStatus(if (url.isEmpty()) getString(R.string.ai_server_cleared) else getString(R.string.ai_server_set, url))
             }
             .setNegativeButton(android.R.string.cancel, null)
             .show()
+    }
+
+    // --- Live frames for the web frontend --------------------------------------------------------
+
+    /**
+     * While an AI server is set, upload frames to /api/videoframe as they arrive, up to 30 per
+     * second (see [FrameForwarder]), and the GPS position every 3 s. Runs only while the app is
+     * visible, like the camera itself.
+     */
+    private fun startFrameForwarding() {
+        stopFrameForwarding()
+        val url = AiServerClient.normalizeBaseUrl(aiServerUrl)
+        if (url.isEmpty()) return
+        // Storing a frame is instant on the server; don't wait the 90 s a question may take.
+        val client = AiServerClient(url, readTimeoutMs = FORWARD_READ_TIMEOUT_MS)
+        val executor = Executors.newSingleThreadExecutor()
+        forwardClient = client
+        forwardExecutor = executor
+        frameForwarder = FrameForwarder(
+            encode = { it.toLiveJpeg() },
+            upload = client::sendLiveFrame,
+            executor = executor,
+            nowMs = SystemClock::elapsedRealtime,
+            onError = { Log.d(TAG, "Live frame upload failed: ${it.message}") },
+        )
+        startLocationUpload(client)
+    }
+
+    /** Sends the phone's GPS position to /api/location about every [LOCATION_EVERY_MS]. */
+    @SuppressLint("MissingPermission") // checked just below; requested at startup
+    private fun startLocationUpload(client: AiServerClient) {
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) !=
+            PackageManager.PERMISSION_GRANTED
+        ) return
+        // Its own thread, so a burst of frame uploads never delays the position.
+        val executor = Executors.newSingleThreadExecutor()
+        locationExecutor = executor
+        locationForwarder = FrameForwarder(
+            encode = { AiServerClient.locationJson(it.latitude, it.longitude).toByteArray() },
+            upload = { client.sendLocationJson(it) },
+            executor = executor,
+            nowMs = SystemClock::elapsedRealtime,
+            // A fix can arrive slightly early; 2.5 s keeps the pace near one every 3 s.
+            gate = UploadGate(minIntervalMs = LOCATION_MIN_INTERVAL_MS),
+            onError = { Log.d(TAG, "Location upload failed: ${it.message}") },
+        )
+        val request = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, LOCATION_EVERY_MS)
+            .setMinUpdateIntervalMillis(LOCATION_MIN_INTERVAL_MS)
+            .build()
+        try {
+            fusedLocation.requestLocationUpdates(request, locationCallback, Looper.getMainLooper())
+        } catch (e: SecurityException) {
+            Log.w(TAG, "No location permission; location upload disabled", e)
+            locationForwarder = null
+        }
+    }
+
+    private fun stopFrameForwarding() {
+        frameForwarder = null
+        locationForwarder = null
+        fusedLocation.removeLocationUpdates(locationCallback)
+        forwardClient?.cancel()
+        forwardClient = null
+        forwardExecutor?.shutdownNow()
+        forwardExecutor = null
+        locationExecutor?.shutdownNow()
+        locationExecutor = null
+    }
+
+    /**
+     * Smaller JPEG for the live view: at most [LIVE_WIDTH] wide (the glasses' own 320×240), so 30
+     * frames a second stay light on the hotspot, with the latest obstacle boxes drawn in. Frames
+     * go out before YOLO, so the boxes are from the previous detection (~0.1–0.2 s old), the same
+     * lag as the on-screen overlay. Boxes older than [LIVE_BOXES_MAX_AGE_MS] are left out.
+     * 問問題 keeps the sharper, box-free [toJpeg].
+     */
+    private fun Bitmap.toLiveJpeg(): ByteArray {
+        val fresh = SystemClock.elapsedRealtime() - liveObstaclesAt <= LIVE_BOXES_MAX_AGE_MS
+        val annotated = LiveFrameAnnotator.annotate(this, if (fresh) liveObstacles else emptyList(), LIVE_WIDTH)
+        val out = ByteArrayOutputStream()
+        annotated.compress(Bitmap.CompressFormat.JPEG, LIVE_JPEG_QUALITY, out)
+        annotated.recycle()
+        return out.toByteArray()
     }
 
     /** JPEG for the AI server, at most [MAX_UPLOAD_WIDTH] wide (the glasses send 320×240 anyway). */
@@ -488,7 +629,13 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
         private const val TAG = "ClearPath"
         private const val BEEP_LEAD_MS = 250L
         private const val MAX_UPLOAD_WIDTH = 640
-        private const val STILL_THINKING_EVERY_MS = 10_000L
+        private const val STILL_THINKING_EVERY_MS = 5_000L
+        private const val FORWARD_READ_TIMEOUT_MS = 3_000
+        private const val LIVE_WIDTH = 320
+        private const val LIVE_JPEG_QUALITY = 70
+        private const val LIVE_BOXES_MAX_AGE_MS = 1_000L
+        private const val LOCATION_EVERY_MS = 3_000L
+        private const val LOCATION_MIN_INTERVAL_MS = 2_500L
         private const val ANDROID_17 = 37
         private const val PERMISSION_LOCAL_NETWORK = "android.permission.ACCESS_LOCAL_NETWORK"
     }

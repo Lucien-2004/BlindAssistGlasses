@@ -69,7 +69,9 @@ class Esp32StreamSource(
                     sink.onStatus("眼鏡連線中斷：${e.message ?: "未知錯誤"}，重新連線中")
                     announcedLoss = true
                 }
-                try { Thread.sleep(2000) } catch (_: InterruptedException) { break }
+                // Short: the glasses accept a new connection at once, and every second without
+                // frames is a second without obstacle warnings.
+                try { Thread.sleep(RECONNECT_DELAY_MS) } catch (_: InterruptedException) { break }
             } finally {
                 connection = null
             }
@@ -78,6 +80,7 @@ class Esp32StreamSource(
 
     companion object {
         const val DEFAULT_TCP_PORT = 8888
+        const val RECONNECT_DELAY_MS = 500L
 
         /**
          * Wi-Fi: the XIAO ESP32S3 runs a TCP server and the phone connects to it.

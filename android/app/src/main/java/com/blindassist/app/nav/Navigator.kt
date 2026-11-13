@@ -27,6 +27,8 @@ class Navigator(
     private val maps: MapsClient,
     private val speaker: Speaker,
     private val scope: CoroutineScope,
+    /** Places saved on the family dashboard, checked before Google; null to skip. */
+    private val savedPlaces: SavedPlaceResolver? = null,
     private val onStatus: (String) -> Unit,
 ) {
     private val fused = LocationServices.getFusedLocationProviderClient(context.applicationContext)
@@ -51,7 +53,23 @@ class Navigator(
             say("正在搜尋$query")
             val here = currentLocation() ?: return@launch say("無法取得目前位置，請確認定位已開啟")
             try {
-                val place = withContext(Dispatchers.IO) { maps.searchPlace(query, here, nearest) }
+                // A place the family saved ("home", "學校") wins over a Google search. "附近的…"
+                // means the closest one of a kind, which only Google can answer.
+                var searchQuery = query
+                if (!nearest && savedPlaces != null) {
+                    when (val saved = withContext(Dispatchers.IO) { savedPlaces.resolve(query) }) {
+                        is SavedPlaceResult.Match -> {
+                            destination = saved.place
+                            startRoute(saved.place, here, announce = true)
+                            return@launch
+                        }
+                        is SavedPlaceResult.Ambiguous ->
+                            return@launch say(SavedPlaceResolver.ambiguousPrompt(saved.candidates))
+                        is SavedPlaceResult.NotFound -> saved.query?.let { searchQuery = it }
+                        null -> {}   // no server / unreachable: Google only
+                    }
+                }
+                val place = withContext(Dispatchers.IO) { maps.searchPlace(searchQuery, here, nearest) }
                     ?: return@launch say("找不到$query")
                 destination = place
                 startRoute(place, here, announce = true)

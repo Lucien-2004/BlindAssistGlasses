@@ -36,7 +36,7 @@ App 每次呼叫 Google 都會帶上 `X-Android-Package` 與 `X-Android-Cert`（
 | 「停止導航」 | 結束導航 |
 | 「影像來源」按鈕 | 切換手機鏡頭（測試用）/ 眼鏡（Wi-Fi，IP 留空自動尋找） |
 | 「問問題」按鈕 | 嗶聲後發問（例如「這是什麼」），說完自動送到 AI 伺服器，播放回答；再按一下可提早結束錄音 |
-| 長按「問問題」 | 設定 AI 伺服器位址（筆電 IP，預設連接埠 8765） |
+| 長按「問問題」 | 設定 AI 伺服器位址（筆電 IP，預設連接埠 8787；舊的 `AiServer/test.py` 請輸入 `IP:8765`） |
 
 避障警告會自動播報，例如「前方1.2公尺有機車，請稍向右」；1 公尺內會立即插播。
 
@@ -52,9 +52,12 @@ speech/   TTS、語音指令辨識與解析
 
 ## AI 伺服器（問問題）
 
-「問問題」使用 [BlindAssistDevice](https://github.com/tzicube/BlindAssistDevice) 的 AI 伺服器（`AiServer/test.py`，port 8765），
+「問問題」使用 [BlindAssistDevice](https://github.com/tzicube/BlindAssistDevice) 的伺服器（`unified_server.py`，port 8787），
 API 不需修改：App 先把當下畫面送到 `POST /api/videoframe`（image/jpeg），再把錄音送到 `POST /api/recognize`（audio/wav，16 kHz），
 伺服器以 Whisper 轉文字、Gemma 看畫面回答、Piper 轉語音，回傳 audio/wav 由手機播放。
+
+設定了 AI 伺服器時，App 開著就會把畫面一進來就送到 `POST /api/videoframe`（每秒最多 30 張、縮成 320 寬；眼鏡本身約 10 張），
+讓網頁前端用 `GET /api/image` 看到即時畫面；同時每 3 秒把手機 GPS 位置送到 `POST /api/location`（眼鏡沒有 GPS），網頁地圖會顯示。同時只送一張，上一張還沒送完就跳過；失敗時等 2 秒再試，只記錄不播報（`ask/FrameForwarder.kt`）。
 
 1. 筆電和手機連同一個網路（例如都連手機熱點）。
 2. 筆電啟動伺服器：

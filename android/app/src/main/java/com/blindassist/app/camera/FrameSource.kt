@@ -11,6 +11,15 @@ interface FrameSink {
     fun onUltrasonic(distancesCm: IntArray)
 
     fun onStatus(message: String)
+
+    /** The glasses' MPU6050 saw a sudden change (possible fall); [sizeG] is how big it was. */
+    fun onFall(sizeG: Float) {}
+
+    /** The glasses' middle sonar saw something [distanceCm] away (-1 if not given): warn the user. */
+    fun onObstacleAlert(distanceCm: Int) {}
+
+    /** The glasses' compass: [degrees] 0 = north, 90 = east; [name] is 北 / 東 / 南 / 西. */
+    fun onHeading(degrees: Float, name: String) {}
 }
 
 interface FrameSource {

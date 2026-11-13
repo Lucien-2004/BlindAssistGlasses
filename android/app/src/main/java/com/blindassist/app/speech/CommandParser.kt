@@ -62,6 +62,21 @@ object CommandParser {
         return Command.Unknown(raw)
     }
 
+    /**
+     * The answer to 「你想去哪裡？」 when it is not a command: the place itself (「便利商店」).
+     * A leading 「在」 is dropped, as the recogniser often hears 「去」 that way. Null when nothing
+     * is left or it is too long to be a place name.
+     */
+    fun bareDestination(raw: String): String? {
+        var t = raw.replace(" ", "").replace(TRIM, "")
+        if (t.length > 1 && t.startsWith("在")) t = t.removePrefix("在")
+        NEAREST_WORDS.firstOrNull { t.startsWith(it) }?.let { t = t.removePrefix(it) }
+        t = t.replace(TRIM, "")
+        // Chinese only: an English sentence that is not a command ("what is this") is not a place.
+        val hasHan = t.any { Character.UnicodeScript.of(it.code) == Character.UnicodeScript.HAN }
+        return t.takeIf { hasHan && it.length <= 20 }
+    }
+
     /** "take me to the library", "navigate to the nearest pharmacy", "go home". */
     private fun parseEnglishNavigation(text: String): Command? {
         if (EN_HOME.matches(text)) return Command.Navigate("home", nearest = false)

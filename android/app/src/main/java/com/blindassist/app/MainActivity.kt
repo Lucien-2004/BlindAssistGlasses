@@ -4,13 +4,17 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.location.Geocoder
 import android.location.Location
 import android.media.AudioManager
 import android.media.ToneGenerator
+import android.os.BatteryManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Looper
 import android.os.SystemClock
+import android.os.VibrationEffect
+import android.os.Vibrator
 import android.text.InputType
 import android.util.Log
 import android.view.View
@@ -44,6 +48,7 @@ import com.blindassist.app.nav.Navigator
 import com.blindassist.app.nav.SavedPlaceResolver
 import com.blindassist.app.speech.Command
 import com.blindassist.app.speech.CommandParser
+import com.blindassist.app.speech.SourceChoice
 import com.blindassist.app.speech.Speaker
 import com.blindassist.app.speech.VoiceCommandListener
 import com.blindassist.app.ui.DetectionOverlayView
@@ -93,6 +98,12 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
     private var askClient: AiServerClient? = null
     /** Bumped for every new question and on cancel, so late results of an abandoned question are ignored. */
     private var askGeneration = 0
+    /** Bumped whenever a spoken question (「你想去哪裡？」…) is started or abandoned; stale callbacks check it. */
+    private var promptToken = 0
+    private var talkPrompting = false
+    /** The next recognized speech answers 「要用眼鏡還是手機鏡頭？」 instead of being a command. */
+    private var awaitingSource = false
+    private var sourceDialog: AlertDialog? = null
     private var pendingRecordingStart: Runnable? = null
 
     // Keeps the AI server's last frame fresh so the team's web frontend shows a live view.
@@ -102,10 +113,18 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
     @Volatile private var liveObstaclesAt = 0L
     // Same idea for the phone's GPS position (the glasses have no GPS).
     @Volatile private var locationForwarder: FrameForwarder<Location>? = null
+    /** Last GPS fix, for the /api/caution report when the glasses see a fall. */
+    @Volatile private var lastLocation: Location? = null
+    /** Facing direction from the glasses' compass (the phone's own compass is not used). */
+    @Volatile private var espHeading: Float? = null
+    @Volatile private var espHeadingAt = 0L
     private val fusedLocation by lazy { LocationServices.getFusedLocationProviderClient(this) }
     private val locationCallback = object : LocationCallback() {
         override fun onLocationResult(result: LocationResult) {
-            result.lastLocation?.let { locationForwarder?.offer(it) }
+            result.lastLocation?.let {
+                lastLocation = it
+                locationForwarder?.offer(it)
+            }
         }
     }
     private var forwardClient: AiServerClient? = null
@@ -152,7 +171,10 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
         }
         monitor = ObstacleMonitor(detector, speaker, this)
         val savedPlaces = SavedPlaceResolver({ AiServerClient.normalizeBaseUrl(aiServerUrl) })
-        navigator = Navigator(this, MapsClient(this, BuildConfig.MAPS_API_KEY), speaker, lifecycleScope, savedPlaces) { msg ->
+        navigator = Navigator(
+            this, MapsClient(this, BuildConfig.MAPS_API_KEY), speaker, lifecycleScope, savedPlaces,
+            heading = { freshEspHeading() },
+        ) { msg ->
             runOnUiThread { statusText.text = msg }
         }
         voice = VoiceCommandListener(this, this)
@@ -163,12 +185,9 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
         askButton.setOnClickListener { onAskPressed() }
         askButton.setOnLongClickListener { askServerUrl(); true }
 
-        talkButton.setOnClickListener {
-            if (voice.listening) voice.cancel() else startListening()
-        }
-        findViewById<Button>(R.id.describeButton).setOnClickListener { describeScene() }
-        findViewById<Button>(R.id.stopNavButton).setOnClickListener { navigator.stop() }
-        findViewById<Button>(R.id.sourceButton).setOnClickListener { chooseSource() }
+        // 「前面有什麼」 and 「停止導航」 have no buttons any more; both are voice commands on the talk button.
+        talkButton.setOnClickListener { onTalkPressed() }
+        findViewById<Button>(R.id.sourceButton).setOnClickListener { onSourcePressed() }
 
         speaker.speak(getString(R.string.welcome))
     }
@@ -189,6 +208,9 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
     override fun onStop() {
         super.onStop()
         // Also drops a pending automatic retry, so recognition never restarts in the background.
+        promptToken++
+        talkPrompting = false
+        awaitingSource = false
         voice.cancel()
         source?.stop()
         source = null
@@ -244,20 +266,83 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
         }
         override fun onUltrasonic(distancesCm: IntArray) = monitor.onUltrasonic(distancesCm)
         override fun onStatus(message: String) = monitor.onStatus(message)
+        override fun onFall(sizeG: Float) {
+            reportCaution(sizeG)
+            runOnUiThread { onFallAlert(sizeG) }
+        }
+        override fun onObstacleAlert(distanceCm: Int) {
+            monitor.glassesWarnSonar = true
+            runOnUiThread { showObstacleAlert(distanceCm) }
+        }
+        override fun onHeading(degrees: Float, name: String) {
+            espHeading = degrees
+            espHeadingAt = SystemClock.elapsedRealtime()
+            // Turning the head should turn the dashboard arrow without waiting for the next GPS
+            // fix: resend the last position when the heading moved enough (the gate keeps it ≤ 1/s).
+            val sent = lastSentHeading
+            val diff = if (sent == null) 360f else Math.abs(((degrees - sent + 540f) % 360f) - 180f)
+            if (diff >= HEADING_RESEND_DEG) {
+                lastLocation?.let { loc ->
+                    if (locationForwarder?.offer(loc) == true) lastSentHeading = degrees
+                }
+            }
+        }
     }
 
-    private fun chooseSource() {
+    /** The glasses' heading if it arrived in the last [HEADING_MAX_AGE_MS]; otherwise null. */
+    private fun freshEspHeading(): Float? =
+        espHeading?.takeIf { SystemClock.elapsedRealtime() - espHeadingAt <= HEADING_MAX_AGE_MS }
+
+    /**
+     * 影像來源: asks 「要用眼鏡還是手機鏡頭？」 aloud and listens for the answer, and shows the same
+     * choice on screen for anyone who can see it. Whichever answers first wins.
+     */
+    private fun onSourcePressed() {
+        if (voice.listening) voice.cancel()
+        sourceDialog?.dismiss()
         val labels = arrayOf(
             getString(R.string.source_phone), getString(R.string.source_wifi),
         )
-        AlertDialog.Builder(this)
+        sourceDialog = AlertDialog.Builder(this)
             .setTitle(R.string.choose_source)
             .setSingleChoiceItems(labels, sourceType.ordinal) { dialog, which ->
                 dialog.dismiss()
+                cancelSourceQuestion()
                 val type = SourceType.entries[which]
                 if (type == SourceType.WIFI) askWifiHost() else applySource(type)
             }
+            .setOnDismissListener { sourceDialog = null }
             .show()
+        val token = ++promptToken
+        setStatus(getString(R.string.source_question))
+        speaker.prompt(getString(R.string.source_question)) {
+            if (token != promptToken || sourceDialog == null) return@prompt
+            awaitingSource = true
+            startListening(keepPrompt = true)
+        }
+    }
+
+    private fun cancelSourceQuestion() {
+        promptToken++
+        if (awaitingSource) {
+            awaitingSource = false
+            if (voice.listening) voice.cancel()
+        }
+    }
+
+    /** The spoken answer to 「要用眼鏡還是手機鏡頭？」. */
+    private fun onSourceAnswer(text: String) {
+        awaitingSource = false
+        val glasses = SourceChoice.parse(text)
+        if (glasses == null) {
+            speaker.speak(getString(R.string.source_not_understood))
+            return
+        }
+        val type = if (glasses) SourceType.WIFI else SourceType.PHONE
+        sourceDialog?.dismiss()
+        // By voice there is no address to type: the glasses are found automatically (or the saved address is used).
+        applySource(type)
+        speaker.speak(getString(if (type == SourceType.WIFI) R.string.source_set_wifi else R.string.source_set_phone))
     }
 
     private fun askWifiHost() {
@@ -297,6 +382,11 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
         perfText.post { perfText.text = "YOLO $inferenceMs ms" }
     }
 
+    override fun onUrgentWhileMuted() {
+        val vibrator = getSystemService(Vibrator::class.java) ?: return
+        vibrator.vibrate(VibrationEffect.createWaveform(longArrayOf(0, 250, 120, 250), -1))
+    }
+
     override fun onStatus(message: String) {
         runOnUiThread { sourceText.text = message }
         // Connection changes matter to someone who cannot see the screen.
@@ -305,7 +395,39 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
 
     // --- Voice commands ---------------------------------------------------------------------------
 
-    private fun startListening() {
+    /**
+     * 說話: asks 「你想去哪裡？」 first, then listens. Pressing again while it asks cancels; pressing
+     * again while it listens means "I'm done talking": what was said so far is recognised.
+     * (It used to cancel there too, which threw the words away and showed 語音辨識失敗 code 5.)
+     */
+    private fun onTalkPressed() {
+        if (voice.listening && !talkPrompting) {
+            voice.finish()
+            return
+        }
+        if (voice.listening || talkPrompting) {
+            promptToken++
+            talkPrompting = false
+            speaker.stop()
+            voice.cancel()
+            talkButton.setText(R.string.talk)
+            return
+        }
+        cancelSourceQuestion()
+        if (asking) cancelQuestion()
+        answerPlayer.stop()
+        val token = ++promptToken
+        talkPrompting = true
+        setStatus(getString(R.string.talk_question))
+        speaker.prompt(getString(R.string.talk_question)) {
+            if (token != promptToken) return@prompt
+            talkPrompting = false
+            startListening()
+        }
+    }
+
+    private fun startListening(keepPrompt: Boolean = false) {
+        if (!keepPrompt) awaitingSource = false
         // The big button always wins: drop any question in progress (including its beep delay and a
         // pending answer) so a question and a voice command never share the microphone.
         if (asking) cancelQuestion()
@@ -326,19 +448,96 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
 
     override fun onText(text: String) {
         setStatus("你說：$text")
+        if (awaitingSource) return onSourceAnswer(text)
         when (val cmd = CommandParser.parse(text)) {
             is Command.Navigate -> navigator.navigateTo(cmd.destination, cmd.nearest)
             Command.StopNavigation -> navigator.stop()
             Command.DescribeScene -> describeScene()
             Command.Repeat -> navigator.repeatInstruction()
             Command.Help -> speaker.speak(getString(R.string.help))
-            is Command.Unknown -> speaker.speak("聽不懂「${cmd.text}」。${getString(R.string.help)}")
+            is Command.Unknown -> {
+                // 說話 asked 「你想去哪裡？」, so a bare answer (「便利商店」) is the destination. The
+                // recogniser often hears 「去」 as 「在」 (「去便利商店」 → 「在便利商店」): drop it.
+                val dest = CommandParser.bareDestination(text)
+                if (dest != null) navigator.navigateTo(dest, nearest = false)
+                else speaker.speak("聽不懂「${cmd.text}」。${getString(R.string.help)}")
+            }
         }
     }
 
     override fun onFailure(message: String) {
+        awaitingSource = false
         setStatus(message)
         speaker.speak(message)
+    }
+
+    // --- Fall alert from the glasses ----------------------------------------------------------------
+
+    /**
+     * The glasses' MPU6050 saw a sudden change (possible fall). This wins over everything else:
+     * whatever the user was doing (being asked a question, speaking, asking the AI, listening to
+     * an answer) is dropped so 「小心」 is heard clearly, and the phone vibrates in case it is not.
+     */
+    private fun onFallAlert(sizeG: Float) {
+        if (!lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return
+        Log.i(TAG, "Fall alert from the glasses (change ${"%.2f".format(sizeG)} g)")
+        promptToken++
+        talkPrompting = false
+        cancelSourceQuestion()
+        sourceDialog?.dismiss()
+        if (voice.listening) voice.cancel()
+        if (asking) cancelQuestion()
+        answerPlayer.stop()
+        talkButton.setText(R.string.talk)
+        setStatus(getString(R.string.fall_status))
+        speaker.speak(getString(R.string.fall_warning), Speaker.Priority.URGENT)
+        getSystemService(Vibrator::class.java)?.vibrate(
+            VibrationEffect.createWaveform(longArrayOf(0, 600, 200, 600, 200, 600), -1)
+        )
+    }
+
+    /**
+     * Tells the AI server a fall happened: POST <server>/api/caution (JSON from
+     * [AiServerClient.cautionJson]). Runs on its own thread; does nothing without a server address.
+     */
+    private fun reportCaution(sizeG: Float) {
+        val url = AiServerClient.normalizeBaseUrl(aiServerUrl)
+        if (url.isEmpty()) {
+            Log.w(TAG, "Fall seen but no AI server set; /api/caution not sent")
+            return
+        }
+        val loc = lastLocation
+        val body = AiServerClient.cautionJson(
+            sizeG, System.currentTimeMillis(), loc?.latitude, loc?.longitude, freshEspHeading(),
+        ).toByteArray()
+        Thread({
+            try {
+                val reply = AiServerClient(url, readTimeoutMs = FORWARD_READ_TIMEOUT_MS).sendCaution(body)
+                Log.i(TAG, "Fall reported to $url/api/caution, server replied: $reply")
+            } catch (e: Exception) {
+                Log.w(TAG, "Fall report to /api/caution failed: ${e.message}")
+            }
+        }, "caution-upload").start()
+    }
+
+    /**
+     * The glasses' middle sonar saw something close: say 「前方有障礙物，請小心」 at once.
+     * While the microphone is open (a voice command such as 「去…」, or a question being recorded), while
+     * the app is asking the user something, or while an AI question/answer is in progress, it only
+     * vibrates: speaking would go into the microphone and cut off the prompt, so the command or
+     * question could not be understood.
+     */
+    private fun showObstacleAlert(distanceCm: Int) {
+        if (!lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return
+        Log.i(TAG, "Obstacle alert from the glasses ($distanceCm cm)")
+        val busy = monitor.paused || monitor.voiceMuted || voice.listening || talkPrompting ||
+            awaitingSource || asking
+        if (busy) {
+            getSystemService(Vibrator::class.java)?.vibrate(VibrationEffect.createOneShot(300, 255))
+            return
+        }
+        setStatus(getString(R.string.obstacle_warning) + if (distanceCm > 0) "（$distanceCm 公分）" else "")
+        speaker.speak(getString(R.string.obstacle_warning), Speaker.Priority.URGENT)
     }
 
     private fun describeScene() {
@@ -387,22 +586,29 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
             return
         }
         if (voice.listening) voice.cancel()
+        cancelSourceQuestion()
+        talkPrompting = false
         answerPlayer.stop()
         val generation = ++askGeneration
         asking = true
-        setQuietForMicrophone(true)
         askButton.setText(R.string.ask_recording)
-        setStatus(getString(R.string.ask_recording_status))
-        // The beep tells someone who cannot see the screen when to start talking.
-        beeper?.startTone(ToneGenerator.TONE_PROP_BEEP, 150)
-        val start = Runnable {
-            pendingRecordingStart = null
-            if (generation == askGeneration && asking && !recorder.isRecording) {
-                recorder.start { result -> runOnUiThread { onQuestionRecorded(generation, result) } }
+        setStatus(getString(R.string.ask_question))
+        // Ask first, then go quiet and beep: the microphone must not record the question being asked.
+        speaker.prompt(getString(R.string.ask_question)) {
+            if (generation != askGeneration || !asking) return@prompt
+            setQuietForMicrophone(true)
+            setStatus(getString(R.string.ask_recording_status))
+            // The beep tells someone who cannot see the screen when to start talking.
+            beeper?.startTone(ToneGenerator.TONE_PROP_BEEP, 150)
+            val start = Runnable {
+                pendingRecordingStart = null
+                if (generation == askGeneration && asking && !recorder.isRecording) {
+                    recorder.start { result -> runOnUiThread { onQuestionRecorded(generation, result) } }
+                }
             }
+            pendingRecordingStart = start
+            askButton.postDelayed(start, BEEP_LEAD_MS)
         }
-        pendingRecordingStart = start
-        askButton.postDelayed(start, BEEP_LEAD_MS)
     }
 
     private fun onQuestionRecorded(generation: Int, result: QuestionRecorder.Result) {
@@ -433,47 +639,73 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
                     speaker.speak(getString(R.string.ask_still_thinking))
                 }
             }
-            val answer = try {
+            // The server sends the answer one sentence at a time (SharedProtocol/API.md); the first
+            // sentence plays while Gemma is still writing the rest, instead of after all of it.
+            var answerStarted = false
+            fun onSentence(sentence: AiServerClient.Sentence) {
+                if (generation != askGeneration || !asking) return
+                if (!lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return
+                if (!answerStarted) {
+                    answerStarted = true
+                    reminder.cancel()
+                    setStatus(getString(R.string.ask_answering))
+                    speaker.stop()
+                    speaker.suppressed = true
+                    // Nothing talks over the answer, not even urgent warnings: those vibrate instead.
+                    monitor.voiceMuted = true
+                    answerPlayer.start {
+                        if (generation == askGeneration) {
+                            speaker.suppressed = false
+                            monitor.voiceMuted = false
+                            monitor.urgentOnly = false
+                            asking = false
+                            setStatus(getString(R.string.ask_done))
+                        }
+                    }
+                }
+                answerPlayer.add(sentence.wav)
+            }
+            try {
                 withContext(Dispatchers.IO) {
                     client.sendFrame(frame.toJpeg())
-                    client.ask(wav)
+                    client.askStreaming(wav) { sentence -> askButton.post { onSentence(sentence) } }
                 }
             } catch (e: CancellationException) {
                 throw e
-            } catch (e: AiServerClient.AiServerException) {
-                if (generation != askGeneration) return@launch
-                Log.w(TAG, "AI server: ${e.detail}", e)
-                return@launch finishAsk(e.userMessage)
             } catch (e: Exception) {
+                val detail = (e as? AiServerClient.AiServerException)?.detail ?: e.toString()
+                Log.w(TAG, "AI server: $detail", e)
                 if (generation != askGeneration) return@launch
-                Log.w(TAG, "AI server request failed", e)
-                return@launch finishAsk(AiServerClient.MSG_FAILED)
+                // Sentences that already arrived keep playing; the answer just ends there.
+                if (!answerStarted) {
+                    return@launch finishAsk(
+                        (e as? AiServerClient.AiServerException)?.userMessage ?: AiServerClient.MSG_FAILED
+                    )
+                }
             } finally {
                 reminder.cancel()
             }
-            if (generation != askGeneration || !asking) return@launch
-            if (!lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
-                asking = false
-                monitor.urgentOnly = false
-                return@launch
-            }
-            setStatus(getString(R.string.ask_answering))
-            speaker.stop()
-            speaker.suppressed = true
-            val started = answerPlayer.play(answer) {
-                if (generation == askGeneration) {
-                    speaker.suppressed = false
-                    monitor.urgentOnly = false
+            // Sentences posted above may still be queued; end the answer after them, in the same queue.
+            askButton.post {
+                if (generation != askGeneration) return@post
+                if (answerStarted) {
+                    answerPlayer.endOfAnswer()
+                } else if (asking) {
+                    // Background, or every sentence failed to arrive in time.
                     asking = false
-                    setStatus(getString(R.string.ask_done))
+                    monitor.urgentOnly = false
+                    if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+                        finishAsk(getString(R.string.ask_play_failed))
+                    }
                 }
             }
-            if (!started && generation == askGeneration) finishAsk(getString(R.string.ask_play_failed))
         }
     }
 
     private fun finishAsk(message: String) {
         asking = false
+        speaker.suppressed = false
+        monitor.voiceMuted = false
         monitor.urgentOnly = false
         setStatus(message)
         speaker.speak(message)
@@ -490,6 +722,8 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
         askClient = null
         recorder.cancel()
         answerPlayer.stop()
+        speaker.suppressed = false
+        monitor.voiceMuted = false
         monitor.urgentOnly = false
         if (asking) {
             asking = false
@@ -555,6 +789,36 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
         startLocationUpload(client)
     }
 
+    @Volatile private var locationUsesTelemetry = false
+    @Volatile private var lastSentHeading: Float? = null
+    private var addressCache: Pair<Location, String>? = null
+
+    /**
+     * Street address for /api/telemetry (the server requires one). Looked up again only after
+     * moving [ADDRESS_REFRESH_M]; falls back to the coordinates when there is no geocoder or network.
+     * Runs on the location upload thread.
+     */
+    private fun addressFor(loc: Location): String {
+        addressCache?.let { (at, text) -> if (at.distanceTo(loc) < ADDRESS_REFRESH_M) return text }
+        val text = try {
+            @Suppress("DEPRECATION")
+            Geocoder(this, java.util.Locale.TAIWAN).getFromLocation(loc.latitude, loc.longitude, 1)
+                ?.firstOrNull()?.getAddressLine(0).orEmpty()
+        } catch (e: Exception) {
+            Log.d(TAG, "Geocoder failed: ${e.message}")
+            ""
+        }
+        val result = text.ifBlank { "%.6f, %.6f".format(java.util.Locale.US, loc.latitude, loc.longitude) }
+        addressCache = loc to result
+        return result
+    }
+
+    /** The phone's battery 0–100 (the server's telemetry requires a value). */
+    private fun phoneBatteryPercent(): Int =
+        getSystemService(BatteryManager::class.java)
+            ?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
+            ?.takeIf { it in 0..100 } ?: 100
+
     /** Sends the phone's GPS position to /api/location about every [LOCATION_EVERY_MS]. */
     @SuppressLint("MissingPermission") // checked just below; requested at startup
     private fun startLocationUpload(client: AiServerClient) {
@@ -565,12 +829,25 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
         val executor = Executors.newSingleThreadExecutor()
         locationExecutor = executor
         locationForwarder = FrameForwarder(
-            encode = { AiServerClient.locationJson(it.latitude, it.longitude).toByteArray() },
-            upload = { client.sendLocationJson(it) },
+            // With the glasses' heading: /api/telemetry (the dashboard's map arrow turns with it).
+            // Without (glasses not connected): /api/location as before. encode and upload run
+            // back to back on this one executor, so the path chosen in encode is the one used.
+            encode = { loc ->
+                val heading = freshEspHeading()
+                locationUsesTelemetry = heading != null
+                if (heading != null) {
+                    AiServerClient.telemetryJson(
+                        loc.latitude, loc.longitude, addressFor(loc), heading, phoneBatteryPercent(),
+                    ).toByteArray()
+                } else {
+                    AiServerClient.locationJson(loc.latitude, loc.longitude).toByteArray()
+                }
+            },
+            upload = { if (locationUsesTelemetry) client.sendTelemetryJson(it) else client.sendLocationJson(it) },
             executor = executor,
             nowMs = SystemClock::elapsedRealtime,
-            // A fix can arrive slightly early; 2.5 s keeps the pace near one every 3 s.
-            gate = UploadGate(minIntervalMs = LOCATION_MIN_INTERVAL_MS),
+            // At most once a second: GPS fixes (every ~3 s) plus resends when the glasses turn.
+            gate = UploadGate(minIntervalMs = HEADING_MIN_INTERVAL_MS),
             onError = { Log.d(TAG, "Location upload failed: ${it.message}") },
         )
         val request = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, LOCATION_EVERY_MS)
@@ -636,6 +913,12 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
         private const val LIVE_BOXES_MAX_AGE_MS = 1_000L
         private const val LOCATION_EVERY_MS = 3_000L
         private const val LOCATION_MIN_INTERVAL_MS = 2_500L
+        /** The glasses send their heading twice a second; older than this means the link is gone. */
+        private const val HEADING_MAX_AGE_MS = 3_000L
+        private const val ADDRESS_REFRESH_M = 30f
+        /** Heading change that resends the position, and the fastest rate it may go out at. */
+        private const val HEADING_RESEND_DEG = 5f
+        private const val HEADING_MIN_INTERVAL_MS = 1_000L
         private const val ANDROID_17 = 37
         private const val PERMISSION_LOCAL_NETWORK = "android.permission.ACCESS_LOCAL_NETWORK"
     }

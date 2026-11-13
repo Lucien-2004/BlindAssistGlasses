@@ -61,58 +61,44 @@
         android:textColor="@color/white"
         android:textSize="20sp" />
 
-    <Button
-        android:id="@+id/talkButton"
-        android:layout_width="match_parent"
-        android:layout_height="150dp"
-        android:layout_marginHorizontal="12dp"
-        android:backgroundTint="@color/accent"
-        android:text="@string/talk"
-        android:textColor="@color/black"
-        android:textSize="30sp"
-        android:textStyle="bold" />
-
+    <!-- Three buttons side by side, together as tall as the old big button + button row (150 + 96 dp). -->
     <LinearLayout
         android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_margin="8dp"
+        android:layout_height="246dp"
         android:baselineAligned="false"
-        android:orientation="horizontal">
+        android:orientation="horizontal"
+        android:padding="8dp">
+
+        <Button
+            android:id="@+id/talkButton"
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_margin="4dp"
+            android:layout_weight="1"
+            android:backgroundTint="@color/accent"
+            android:text="@string/talk"
+            android:textColor="@color/black"
+            android:textSize="28sp"
+            android:textStyle="bold" />
 
         <Button
             android:id="@+id/askButton"
             android:layout_width="0dp"
-            android:layout_height="72dp"
+            android:layout_height="match_parent"
             android:layout_margin="4dp"
             android:layout_weight="1"
             android:text="@string/ask"
-            android:textSize="17sp" />
-
-        <Button
-            android:id="@+id/describeButton"
-            android:layout_width="0dp"
-            android:layout_height="72dp"
-            android:layout_margin="4dp"
-            android:layout_weight="1"
-            android:text="@string/describe"
-            android:textSize="17sp" />
-
-        <Button
-            android:id="@+id/stopNavButton"
-            android:layout_width="0dp"
-            android:layout_height="72dp"
-            android:layout_margin="4dp"
-            android:layout_weight="1"
-            android:text="@string/stop_nav"
-            android:textSize="17sp" />
+            android:textSize="24sp"
+            android:textStyle="bold" />
 
         <Button
             android:id="@+id/sourceButton"
             android:layout_width="0dp"
-            android:layout_height="72dp"
+            android:layout_height="match_parent"
             android:layout_margin="4dp"
             android:layout_weight="1"
             android:text="@string/choose_source"
-            android:textSize="17sp" />
+            android:textSize="24sp"
+            android:textStyle="bold" />
     </LinearLayout>
 </LinearLayout>

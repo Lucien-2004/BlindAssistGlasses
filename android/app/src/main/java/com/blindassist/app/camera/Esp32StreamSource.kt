@@ -7,6 +7,7 @@ import android.graphics.Matrix
 import java.io.Closeable
 import java.io.IOException
 import java.io.InputStream
+import java.io.OutputStream
 import java.net.InetSocketAddress
 import java.net.Socket
 
@@ -15,7 +16,12 @@ fun interface Esp32Connector {
     fun open(): Esp32Connection
 }
 
-class Esp32Connection(val input: InputStream, private val closeable: Closeable) : Closeable {
+class Esp32Connection(
+    val input: InputStream,
+    private val closeable: Closeable,
+    /** Phone → glasses direction (speech for the glasses' speaker); null if the link has none. */
+    val output: OutputStream? = null,
+) : Closeable {
     override fun close() = closeable.close()
 }
 
@@ -53,6 +59,8 @@ class Esp32StreamSource(
                 sink.onStatus("正在連線眼鏡（$label）…")
                 connector.open().use { conn ->
                     connection = conn
+                    // From now on the app's speech plays on the glasses' speaker.
+                    conn.output?.let(GlassesAudio::attach)
                     sink.onStatus("眼鏡已連線（$label）")
                     announcedLoss = false
                     val reader = Esp32PacketReader(conn.input.buffered(64 * 1024))
@@ -73,6 +81,7 @@ class Esp32StreamSource(
                                 Esp32Protocol.decodeHeading(packet.payload)?.let {
                                     sink.onHeading(it, Esp32Protocol.directionName(it))
                                 }
+                            Esp32Protocol.TYPE_MIC -> GlassesAudio.onMicPacket(packet.payload)
                             // TYPE_IMU and unknown types: nothing to do (they keep the link alive).
                         }
                     }
@@ -87,6 +96,7 @@ class Esp32StreamSource(
                 // frames is a second without obstacle warnings.
                 try { Thread.sleep(RECONNECT_DELAY_MS) } catch (_: InterruptedException) { break }
             } finally {
+                connection?.output?.let(GlassesAudio::detach)
                 connection = null
             }
         }
@@ -131,7 +141,7 @@ class Esp32StreamSource(
                     socket.close()
                     throw e
                 }
-                Esp32Connection(socket.getInputStream(), socket)
+                Esp32Connection(socket.getInputStream(), socket, socket.getOutputStream())
             }, if (auto) "Wi-Fi 自動" else "Wi-Fi $host", upright = true)
         }
     }

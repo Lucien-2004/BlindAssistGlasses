@@ -3,7 +3,10 @@ package com.blindassist.app.speech
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.media.AudioFormat
+import android.os.Build
 import android.os.Bundle
+import android.os.ParcelFileDescriptor
 import android.os.Handler
 import android.os.Looper
 import android.speech.RecognitionListener
@@ -120,6 +123,47 @@ class VoiceCommandListener(
         r.startListening(buildIntent())
     }
 
+    /** Read end of the pipe that feeds [recognizeRecorded] audio to the recogniser. */
+    private var audioPipe: ParcelFileDescriptor? = null
+
+    /**
+     * Recognises audio that was already recorded elsewhere (the glasses' microphone) instead of
+     * listening to the phone's microphone. [pcm] is 16-bit LE mono at [sampleRate]. Needs Android 13+
+     * (RecognizerIntent.EXTRA_AUDIO_SOURCE); the result arrives via onText / onFailure as usual.
+     */
+    fun recognizeRecorded(pcm: ByteArray, sampleRate: Int) {
+        val r = recognizer ?: return callback.onFailure("這支手機沒有語音辨識服務")
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            return callback.onFailure("需要 Android 13 以上，才能辨識眼鏡錄到的聲音")
+        }
+        if (listening) return
+        val (readEnd, writeEnd) = ParcelFileDescriptor.createPipe()
+        audioPipe = readEnd
+        retriesLeft = 0   // the audio can only be read once
+        setListening(true)
+        r.startListening(buildIntent().apply {
+            putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE, readEnd)
+            putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_CHANNEL_COUNT, 1)
+            putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_ENCODING, AudioFormat.ENCODING_PCM_16BIT)
+            putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_SAMPLING_RATE, sampleRate)
+        })
+        Thread({
+            try {
+                ParcelFileDescriptor.AutoCloseOutputStream(writeEnd).use {
+                    it.write(pcm)
+                    it.write(ByteArray(sampleRate * 2))   // 1 s of silence: lets it hear the end of speech
+                }
+            } catch (e: Exception) {
+                // The recogniser finished or was cancelled before reading everything.
+            }
+        }, "recorded-audio").start()
+    }
+
+    private fun closeAudioPipe() {
+        try { audioPipe?.close() } catch (_: Exception) {}
+        audioPipe = null
+    }
+
     /**
      * The user says they have finished talking (pressed the button again): stop recording and
      * recognise what was said so far. Unlike [cancel], the result still arrives via onText.
@@ -169,6 +213,7 @@ class VoiceCommandListener(
     }
 
     private fun setListening(value: Boolean) {
+        if (!value) closeAudioPipe()
         if (listening == value) return
         listening = value
         callback.onListeningChanged(value)

@@ -38,12 +38,15 @@ import com.blindassist.app.ask.QuestionRecorder
 import com.blindassist.app.camera.Esp32StreamSource
 import com.blindassist.app.camera.FrameSink
 import com.blindassist.app.camera.FrameSource
+import com.blindassist.app.camera.GlassesAudio
 import com.blindassist.app.camera.PhoneCameraSource
 import com.blindassist.app.detect.Detection
 import com.blindassist.app.detect.YoloDetector
 import com.blindassist.app.guide.Obstacle
 import com.blindassist.app.guide.ObstacleMonitor
+import com.blindassist.app.nav.LatLng
 import com.blindassist.app.nav.MapsClient
+import com.blindassist.app.nav.Place
 import com.blindassist.app.nav.Navigator
 import com.blindassist.app.nav.SavedPlaceResolver
 import com.blindassist.app.speech.Command
@@ -51,6 +54,7 @@ import com.blindassist.app.speech.CommandParser
 import com.blindassist.app.speech.SourceChoice
 import com.blindassist.app.speech.Speaker
 import com.blindassist.app.speech.VoiceCommandListener
+import com.blindassist.app.speech.WavPcm
 import com.blindassist.app.ui.DetectionOverlayView
 import com.blindassist.app.ui.LiveFrameAnnotator
 import com.google.android.gms.location.LocationCallback
@@ -94,8 +98,8 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
     @Volatile private var latestFrame: Bitmap? = null
     /** True from pressing 問問題 until the answer has finished (main thread only). */
     private var asking = false
-    private var askJob: Job? = null
-    private var askClient: AiServerClient? = null
+    /** The recogniser is working on the recorded 問問題 question: its text goes to [answerQuestion]. */
+    private var questionPending = false
     /** Bumped for every new question and on cancel, so late results of an abandoned question are ignored. */
     private var askGeneration = 0
     /** Bumped whenever a spoken question (「你想去哪裡？」…) is started or abandoned; stale callbacks check it. */
@@ -182,7 +186,8 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
         answerPlayer = AnswerPlayer(this)
         beeper = try { ToneGenerator(AudioManager.STREAM_MUSIC, 80) } catch (e: RuntimeException) { null }
         askButton = findViewById(R.id.askButton)
-        askButton.setOnClickListener { onAskPressed() }
+        // The middle button used to be 問問題; it now walks the user home (long-press still sets the server).
+        askButton.setOnClickListener { onHomePressed() }
         askButton.setOnLongClickListener { askServerUrl(); true }
 
         // 「前面有什麼」 and 「停止導航」 have no buttons any more; both are voice commands on the talk button.
@@ -443,14 +448,25 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
         monitor.paused = listening
         speaker.suppressed = listening
         if (listening) speaker.stop()
-        talkButton.setText(if (listening) R.string.listening else R.string.talk)
+        talkButton.setText(if (listening && !questionPending) R.string.listening else R.string.talk)
     }
 
     override fun onText(text: String) {
+        if (questionPending) {
+            questionPending = false
+            asking = false
+            return answerQuestion(text)
+        }
         setStatus("你說：$text")
         if (awaitingSource) return onSourceAnswer(text)
-        when (val cmd = CommandParser.parse(text)) {
-            is Command.Navigate -> navigator.navigateTo(cmd.destination, cmd.nearest)
+        runCommand(CommandParser.parse(text), text)
+    }
+
+    private fun runCommand(command: Command, text: String) {
+        when (val cmd = command) {
+            is Command.Navigate ->
+                if (!cmd.nearest && cmd.destination.lowercase() in HOME_WORDS) goHome()
+                else navigator.navigateTo(cmd.destination, cmd.nearest)
             Command.StopNavigation -> navigator.stop()
             Command.DescribeScene -> describeScene()
             Command.Repeat -> navigator.repeatInstruction()
@@ -466,6 +482,10 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
     }
 
     override fun onFailure(message: String) {
+        if (questionPending) {
+            questionPending = false
+            return finishAsk(message)
+        }
         awaitingSource = false
         setStatus(message)
         speaker.speak(message)
@@ -531,13 +551,35 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
         if (!lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return
         Log.i(TAG, "Obstacle alert from the glasses ($distanceCm cm)")
         val busy = monitor.paused || monitor.voiceMuted || voice.listening || talkPrompting ||
-            awaitingSource || asking
+            awaitingSource || asking || askQuiet
         if (busy) {
             getSystemService(Vibrator::class.java)?.vibrate(VibrationEffect.createOneShot(300, 255))
             return
         }
         setStatus(getString(R.string.obstacle_warning) + if (distanceCm > 0) "（$distanceCm 公分）" else "")
         speaker.speak(getString(R.string.obstacle_warning), Speaker.Priority.URGENT)
+    }
+
+    /** 導航到家: drops whatever the user was doing and starts the walk home. */
+    private fun onHomePressed() {
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+            permissionLauncher.launch(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION))
+            return
+        }
+        promptToken++
+        talkPrompting = false
+        if (voice.listening) voice.cancel()
+        talkButton.setText(R.string.talk)
+        cancelSourceQuestion()
+        if (asking) cancelQuestion()
+        answerPlayer.stop()
+        speaker.stop()
+        goHome()
+    }
+
+    private fun goHome() {
+        setStatus(getString(R.string.home_status))
+        navigator.navigateToFixed(HOME)
     }
 
     private fun describeScene() {
@@ -550,10 +592,13 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
         statusText.text = text
     }
 
-    // --- Asking the AI server -------------------------------------------------------------------
-    // Press 問問題 → beep → the user asks (e.g. 「這是什麼」) → recording stops by itself → the current
-    // frame and the question go to the AI server → its spoken answer is played. Press again to stop
-    // recording early; long-press to set the server address.
+    // --- 問問題 (no AI server) ----------------------------------------------------------------------
+    // Press 問問題 → 「你想問什麼？」 → beep → the user asks (「前面有什麼」) → recording stops by itself
+    // (the glasses' microphone while they are connected) → Android's recogniser turns it into text →
+    // a command (導航, 停止導航, ...) is carried out; anything else is answered with what the camera
+    // sees (YOLO). Press again to stop recording early. Long-press still sets the server address used
+    // for fall reports and location.
+    // The version that sent the question to the AI server: backup/MainActivity.kt.before-remove-ai-ask
 
     private fun onAskPressed() {
         if (recorder.isRecording) {
@@ -566,13 +611,6 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
             finishAsk(getString(R.string.ask_cancelled))
             return
         }
-        if (AiServerClient.normalizeBaseUrl(aiServerUrl).isEmpty()) {
-            speaker.speak(AiServerClient.MSG_NO_URL, Speaker.Priority.URGENT)
-            askServerUrl()
-            return
-        }
-        // Before the frame check: without the local network permission the glasses' frames never
-        // arrive, so asking for it is the only way out of "no frame".
         val missing = buildList {
             add(Manifest.permission.RECORD_AUDIO)
             if (Build.VERSION.SDK_INT >= ANDROID_17) add(PERMISSION_LOCAL_NETWORK)
@@ -581,14 +619,11 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
             permissionLauncher.launch(missing.toTypedArray())
             return
         }
-        if (latestFrame == null) {
-            speaker.speak(getString(R.string.ask_no_frame), Speaker.Priority.URGENT)
-            return
-        }
         if (voice.listening) voice.cancel()
         cancelSourceQuestion()
         talkPrompting = false
         answerPlayer.stop()
+        setAskQuiet(true)   // no obstacle warnings from here until the answer has sunk in
         val generation = ++askGeneration
         asking = true
         askButton.setText(R.string.ask_recording)
@@ -598,8 +633,11 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
             if (generation != askGeneration || !asking) return@prompt
             setQuietForMicrophone(true)
             setStatus(getString(R.string.ask_recording_status))
-            // The beep tells someone who cannot see the screen when to start talking.
-            beeper?.startTone(ToneGenerator.TONE_PROP_BEEP, 150)
+            // The beep tells someone who cannot see the screen when to start talking. With the
+            // glasses it plays on their speaker, and recording waits until it is over (their
+            // microphone sits right next to it).
+            val glassesBeepMs = if (GlassesAudio.connected) GlassesAudio.beep() else -1L
+            if (glassesBeepMs < 0) beeper?.startTone(ToneGenerator.TONE_PROP_BEEP, 150)
             val start = Runnable {
                 pendingRecordingStart = null
                 if (generation == askGeneration && asking && !recorder.isRecording) {
@@ -607,7 +645,7 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
                 }
             }
             pendingRecordingStart = start
-            askButton.postDelayed(start, BEEP_LEAD_MS)
+            askButton.postDelayed(start, if (glassesBeepMs >= 0) glassesBeepMs + GLASSES_BEEP_GAP_MS else BEEP_LEAD_MS)
         }
     }
 
@@ -619,96 +657,67 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
         when (result) {
             QuestionRecorder.Result.NoSpeech -> finishAsk(getString(R.string.ask_no_speech))
             is QuestionRecorder.Result.Failed -> finishAsk(result.message)
-            is QuestionRecorder.Result.Speech -> sendQuestion(generation, result.wav)
+            is QuestionRecorder.Result.Speech -> recognizeQuestion(result.wav)
         }
     }
 
-    private fun sendQuestion(generation: Int, wav: ByteArray) {
-        val frame = latestFrame ?: return finishAsk(getString(R.string.ask_no_frame))
-        val client = AiServerClient(aiServerUrl)
-        askClient = client
-        setStatus(getString(R.string.ask_thinking_status))
-        // From here until the answer has played, only urgent obstacle warnings interrupt.
-        monitor.urgentOnly = true
-        speaker.speak(getString(R.string.ask_thinking))
-        askJob = lifecycleScope.launch {
-            // Silence while the model works sounds like a hang to someone who cannot see the screen.
-            val reminder = launch {
-                while (true) {
-                    delay(STILL_THINKING_EVERY_MS)
-                    speaker.speak(getString(R.string.ask_still_thinking))
-                }
-            }
-            // The server sends the answer one sentence at a time (SharedProtocol/API.md); the first
-            // sentence plays while Gemma is still writing the rest, instead of after all of it.
-            var answerStarted = false
-            fun onSentence(sentence: AiServerClient.Sentence) {
-                if (generation != askGeneration || !asking) return
-                if (!lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return
-                if (!answerStarted) {
-                    answerStarted = true
-                    reminder.cancel()
-                    setStatus(getString(R.string.ask_answering))
-                    speaker.stop()
-                    speaker.suppressed = true
-                    // Nothing talks over the answer, not even urgent warnings: those vibrate instead.
-                    monitor.voiceMuted = true
-                    answerPlayer.start {
-                        if (generation == askGeneration) {
-                            speaker.suppressed = false
-                            monitor.voiceMuted = false
-                            monitor.urgentOnly = false
-                            asking = false
-                            setStatus(getString(R.string.ask_done))
-                        }
-                    }
-                }
-                answerPlayer.add(sentence.wav)
-            }
-            try {
-                withContext(Dispatchers.IO) {
-                    client.sendFrame(frame.toJpeg())
-                    client.askStreaming(wav) { sentence -> askButton.post { onSentence(sentence) } }
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                val detail = (e as? AiServerClient.AiServerException)?.detail ?: e.toString()
-                Log.w(TAG, "AI server: $detail", e)
-                if (generation != askGeneration) return@launch
-                // Sentences that already arrived keep playing; the answer just ends there.
-                if (!answerStarted) {
-                    return@launch finishAsk(
-                        (e as? AiServerClient.AiServerException)?.userMessage ?: AiServerClient.MSG_FAILED
-                    )
-                }
-            } finally {
-                reminder.cancel()
-            }
-            // Sentences posted above may still be queued; end the answer after them, in the same queue.
-            askButton.post {
-                if (generation != askGeneration) return@post
-                if (answerStarted) {
-                    answerPlayer.endOfAnswer()
-                } else if (asking) {
-                    // Background, or every sentence failed to arrive in time.
-                    asking = false
-                    monitor.urgentOnly = false
-                    if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
-                        finishAsk(getString(R.string.ask_play_failed))
-                    }
-                }
-            }
+    /** Turns the recorded question into text; the answer comes from [onText] → [answerQuestion]. */
+    private fun recognizeQuestion(wav: ByteArray) {
+        val pcm = WavPcm.toMonoPcm(wav, QuestionRecorder.SAMPLE_RATE)
+            ?: return finishAsk(getString(R.string.ask_play_failed))
+        setStatus(getString(R.string.ask_recognizing))
+        questionPending = true
+        voice.recognizeRecorded(pcm, QuestionRecorder.SAMPLE_RATE)
+    }
+
+    /**
+     * The recognised question. Commands (「帶我去…」「停止導航」) are carried out; anything else
+     * (「前面有什麼」「這是什麼」「有沒有人」) is answered with what the camera sees, the only thing
+     * the app can answer without the AI server.
+     */
+    private fun answerQuestion(text: String) {
+        askButton.setText(R.string.ask)
+        val cmd = CommandParser.parse(text)
+        if (cmd is Command.Unknown) {
+            val answer = monitor.describeScene()
+            setStatus("你問：$text\n$answer")
+            // Warnings stay quiet until the answer has been said, plus a moment to take it in.
+            speaker.prompt(answer) { endAskQuietSoon() }
+        } else {
+            setStatus("你問：$text")
+            runCommand(cmd, text)
+            endAskQuietSoon()
         }
     }
 
     private fun finishAsk(message: String) {
         asking = false
         speaker.suppressed = false
-        monitor.voiceMuted = false
         monitor.urgentOnly = false
+        setAskQuiet(true)
         setStatus(message)
-        speaker.speak(message)
+        speaker.prompt(message) { endAskQuietSoon() }
+    }
+
+    // ---- Quiet while asking: obstacle warnings do not talk over 問問題 -----------------------------
+
+    /**
+     * True from pressing 問問題 until [ASK_QUIET_GRACE_MS] after its answer was said. Obstacle
+     * warnings (camera and the glasses' sonar) then only vibrate, so the question and the answer are
+     * not cut off and the user has a moment to take the answer in. A fall still interrupts.
+     */
+    private var askQuiet = false
+    private val endAskQuiet = Runnable { setAskQuiet(false) }
+
+    private fun setAskQuiet(quiet: Boolean) {
+        askButton.removeCallbacks(endAskQuiet)
+        askQuiet = quiet
+        monitor.voiceMuted = quiet
+    }
+
+    private fun endAskQuietSoon() {
+        askButton.removeCallbacks(endAskQuiet)
+        askButton.postDelayed(endAskQuiet, ASK_QUIET_GRACE_MS)
     }
 
     /** Drops a question in progress, e.g. when the app goes to the background. */
@@ -716,14 +725,14 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
         askGeneration++
         pendingRecordingStart?.let { askButton.removeCallbacks(it) }
         pendingRecordingStart = null
-        askJob?.cancel()
-        askJob = null
-        askClient?.cancel()  // unblocks a request that is still waiting for the server
-        askClient = null
         recorder.cancel()
+        if (questionPending) {
+            questionPending = false
+            voice.cancel()
+        }
         answerPlayer.stop()
         speaker.suppressed = false
-        monitor.voiceMuted = false
+        setAskQuiet(false)
         monitor.urgentOnly = false
         if (asking) {
             asking = false
@@ -904,9 +913,19 @@ class MainActivity : AppCompatActivity(), ObstacleMonitor.Listener, VoiceCommand
 
     companion object {
         private const val TAG = "ClearPath"
+        /**
+         * 家 for now: 銘傳大學桃園校區, 333桃園市龜山區山頂里德明路5號. Coordinates from Google Places
+         * (「銘傳大學(桃園校區)」), fixed here so the home button needs no place search.
+         */
+        private val HOME = Place("家", "333桃園市龜山區山頂里德明路5號", LatLng(24.9844808, 121.3423518))
+        /** What 「回家」 / "go home" parse to (CommandParser). */
+        private val HOME_WORDS = setOf("家", "home")
         private const val BEEP_LEAD_MS = 250L
+        /** After the glasses' beep has played, wait this long before their microphone records. */
+        private const val GLASSES_BEEP_GAP_MS = 150L
+        /** After 問問題 has been answered, obstacle warnings stay quiet this much longer. */
+        private const val ASK_QUIET_GRACE_MS = 3_000L
         private const val MAX_UPLOAD_WIDTH = 640
-        private const val STILL_THINKING_EVERY_MS = 5_000L
         private const val FORWARD_READ_TIMEOUT_MS = 3_000
         private const val LIVE_WIDTH = 320
         private const val LIVE_JPEG_QUALITY = 70

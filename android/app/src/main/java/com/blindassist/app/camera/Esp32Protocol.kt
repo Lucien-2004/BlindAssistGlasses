@@ -30,6 +30,29 @@ object Esp32Protocol {
      */
     const val TYPE_HEADING = 0x23
 
+    // ---- Phone → glasses (same framing, sent the other way on the same TCP connection) ----
+    /** Speech for the glasses' speaker: PCM 16-bit LE, mono, [AUDIO_SAMPLE_RATE] Hz. */
+    const val TYPE_AUDIO = 0x30
+    /** Stop: the glasses drop all audio not yet played (an urgent message interrupts). No payload. */
+    const val TYPE_AUDIO_STOP = 0x31
+    /** Turn the glasses' microphone on: they start sending [TYPE_MIC]. No payload. */
+    const val TYPE_MIC_START = 0x32
+    /** Turn the glasses' microphone off. No payload. */
+    const val TYPE_MIC_STOP = 0x33
+    /** Glasses → phone: microphone audio, PCM 16-bit LE mono [AUDIO_SAMPLE_RATE] Hz, 100 ms per packet. */
+    const val TYPE_MIC = 0x40
+    const val AUDIO_SAMPLE_RATE = 16_000
+
+    /** Header + payload of one packet, ready to write. */
+    fun encode(type: Int, payload: ByteArray, offset: Int = 0, length: Int = payload.size - offset): ByteArray {
+        val out = ByteArray(7 + length)
+        out[0] = MAGIC_0.toByte(); out[1] = MAGIC_1.toByte(); out[2] = type.toByte()
+        out[3] = length.toByte(); out[4] = (length shr 8).toByte()
+        out[5] = (length shr 16).toByte(); out[6] = (length shr 24).toByte()
+        System.arraycopy(payload, offset, out, 7, length)
+        return out
+    }
+
     /** North, east, south, west, as the glasses number them in [TYPE_HEADING]. */
     val DIRECTIONS = arrayOf("北", "東", "南", "西")
 

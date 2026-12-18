@@ -1,0 +1,4 @@
+# Arduino IDE / arduino-cli defaults for this sketch: XIAO ESP32S3 Sense with OPI PSRAM (camera needs it).
+# The XIAO shows up as a generic "USB 序列裝置" (Espressif 303A:1001), so the IDE cannot name it by itself.
+default_fqbn: esp32:esp32:XIAO_ESP32S3:PSRAM=opi
+default_port: serial://COM3

@@ -6,6 +6,9 @@ import android.media.MediaPlayer
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import com.blindassist.app.camera.Esp32Protocol
+import com.blindassist.app.camera.GlassesAudio
+import com.blindassist.app.speech.WavPcm
 import java.io.File
 
 /**
@@ -14,12 +17,22 @@ import java.io.File
  * The answer can arrive whole ([play]) or one sentence at a time while the server is still
  * writing the rest ([start], then [add] per sentence, then [endOfAnswer]). Sentences play back to
  * back in the order they were added; [done] runs once, after the last one or when stopped.
+ * While the glasses are connected the answer plays on the glasses' speaker ([GlassesAudio]).
  */
 class AnswerPlayer(context: Context) {
     private val file = File(context.cacheDir, "ai_answer.wav")
     private val handler = Handler(Looper.getMainLooper())
     private val queue = SentenceQueue()
     private var player: MediaPlayer? = null
+    /** A sentence is playing on the glasses; [glassesDone] runs when it should have finished. */
+    private var onGlasses = false
+    private val glassesDone = Runnable {
+        onGlasses = false
+        playNext()
+    }
+
+    /** Something (phone or glasses) is playing a sentence right now. */
+    private val busy: Boolean get() = player != null || onGlasses
     private var onDone: (() -> Unit)? = null
 
     /**
@@ -60,14 +73,14 @@ class AnswerPlayer(context: Context) {
     fun add(wav: ByteArray) {
         if (onDone == null) return   // stopped meanwhile
         queue.add(wav)
-        if (player == null) playNext()
+        if (!busy) playNext()
     }
 
     /** No more sentences are coming; [done] runs once the queued ones have played. */
     fun endOfAnswer() {
         if (onDone == null) return
         queue.end()
-        if (player == null) playNext()
+        if (!busy) playNext()
     }
 
     fun stop() {
@@ -85,6 +98,7 @@ class AnswerPlayer(context: Context) {
     }
 
     private fun playNow(wav: ByteArray): Boolean {
+        if (GlassesAudio.connected) return playOnGlasses(wav)
         try {
             file.writeBytes(wav)
             val p = MediaPlayer()
@@ -120,8 +134,26 @@ class AnswerPlayer(context: Context) {
         }
     }
 
+    private fun playOnGlasses(wav: ByteArray): Boolean {
+        val pcm = WavPcm.toMonoPcm(wav, Esp32Protocol.AUDIO_SAMPLE_RATE)
+        val ms = if (pcm != null) GlassesAudio.play(pcm) else -1L
+        if (ms < 0) {
+            Log.w(TAG, "Could not play a sentence of the answer on the glasses")
+            return false
+        }
+        onGlasses = true
+        playedAny = true
+        handler.postDelayed(glassesDone, ms)
+        return true
+    }
+
     private fun releasePlayer() {
         handler.removeCallbacks(watchdog)
+        handler.removeCallbacks(glassesDone)
+        if (onGlasses) {
+            onGlasses = false
+            GlassesAudio.stop()
+        }
         player?.let {
             try { it.stop() } catch (_: Exception) {}
             it.release()

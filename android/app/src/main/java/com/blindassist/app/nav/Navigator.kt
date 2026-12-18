@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.location.Location
 import android.os.Looper
+import android.os.SystemClock
 import com.blindassist.app.speech.Speaker
 import com.google.android.gms.location.LocationCallback
 import com.google.android.gms.location.LocationRequest
@@ -78,6 +79,27 @@ class Navigator(
                 }
                 val place = withContext(Dispatchers.IO) { maps.searchPlace(searchQuery, here, nearest) }
                     ?: return@launch say("找不到$query")
+                destination = place
+                startRoute(place, here, announce = true)
+            } catch (e: Exception) {
+                say("導航失敗：${e.message}")
+            }
+        }
+    }
+
+    /**
+     * Walks to a fixed place (the home button). Its coordinates are known, so there is no place
+     * search, and a recent GPS fix is used instead of waiting for a new one: only the route request
+     * is left between the press and the first instruction. Saved places are not consulted.
+     */
+    fun navigateToFixed(place: Place) {
+        stop(announce = false)
+        job = scope.launch {
+            if (!maps.hasKey) return@launch say("尚未設定 Google Maps 金鑰，無法導航")
+            say("正在規劃回${place.name}的路線")
+            val here = recentLocation() ?: currentLocation()
+                ?: return@launch say("無法取得目前位置，請確認定位已開啟")
+            try {
                 destination = place
                 startRoute(place, here, announce = true)
             } catch (e: Exception) {
@@ -185,6 +207,23 @@ class Navigator(
         updatesActive = true
     }
 
+    /** The last fix if it is under [RECENT_FIX_MAX_AGE_MS] old and good to [RECENT_FIX_MAX_ERROR_M]; else null. */
+    @SuppressLint("MissingPermission")
+    private suspend fun recentLocation(): LatLng? = suspendCancellableCoroutine { cont ->
+        try {
+            fused.lastLocation
+                .addOnSuccessListener { loc ->
+                    val ageMs = loc?.let { (SystemClock.elapsedRealtimeNanos() - it.elapsedRealtimeNanos) / 1_000_000 }
+                    val fresh = loc != null && ageMs!! in 0..RECENT_FIX_MAX_AGE_MS &&
+                        (!loc.hasAccuracy() || loc.accuracy <= RECENT_FIX_MAX_ERROR_M)
+                    cont.resume(if (fresh) LatLng(loc!!.latitude, loc.longitude) else null)
+                }
+                .addOnFailureListener { cont.resume(null) }
+        } catch (_: SecurityException) {
+            cont.resume(null)
+        }
+    }
+
     @SuppressLint("MissingPermission")
     private suspend fun currentLocation(): LatLng? = suspendCancellableCoroutine { cont ->
         try {
@@ -198,6 +237,10 @@ class Navigator(
 
     private companion object {
         const val REMINDER_EVERY_MS = 5_000L
+        // A fix this recent is good enough to start from; walking off course from there is
+        // caught by the normal reroute once live GPS updates arrive.
+        const val RECENT_FIX_MAX_AGE_MS = 120_000L
+        const val RECENT_FIX_MAX_ERROR_M = 100f
     }
 
     private fun say(text: String) {

@@ -25,6 +25,37 @@ XIAO ESP32S3 連上熱點 ──每秒廣播 UDP "CLEARPATH 8888" 到 port 8889�
 - 熱點要設成 **2.4 GHz**（iPhone 打開「最大化相容性」；Android 在熱點設定選 2.4 GHz），ESP32-S3 不支援 5 GHz。
 - 手機開熱點時仍可用行動網路查 Google Maps，不影響導航。
 
+## 雙板架構：D1 mini（感測器）＋ XIAO（相機）
+
+感測器（MPU6050、HMC5883L、中間超音波）改接在 D1 mini（接線：`線路圖/D1Mini_Sensor_Wiring.png`），
+XIAO 只負責相機和喇叭。D1 mini 透過 Wi-Fi 把資料傳給 XIAO，再由 XIAO 轉送給 App，**App 不用改**。
+
+```
+D1 mini ──TCP 8890──▶ XIAO ESP32S3 ──TCP 8888──▶ App
+        ◀── 1 byte：'1' = App 已連線（開始偵測跌倒）、'0' = App 斷線
+```
+
+- 韌體：`esp32/d1mini_sensors/`（開發板 LOLIN(WEMOS) D1 R2 & mini）、`esp32/xiao_cam_hub/`。
+- 兩塊板子連同一個 2.4 GHz 熱點，各自在資料夾放 `secrets.h`（WIFI_SSID / WIFI_PASSWORD）。
+- D1 mini 收到 XIAO 的 UDP 廣播就會自己找到 XIAO；收不到的話，在 `d1mini_sensors/config.h` 填 `XIAO_IP`。
+- D1 mini 送給 XIAO 的封包格式和下面完全一樣（0x10、0x20–0x23），XIAO 原封不動轉給 App。
+- XIAO 序列埠每 2 秒印一行 `[status]`，看得到 D1 mini 的連線狀態和收到的超音波、方向、IMU 數值。
+- 沒有 Android 手機時：電腦開 Windows 行動熱點（2.4 GHz），模擬器的 App 手動輸入 XIAO 的 IP（模擬器收不到 UDP 廣播）。
+
+## 眼鏡喇叭（App → 眼鏡）
+
+眼鏡連線時，App 的語音（障礙物提醒、導航、AI 回答）不從手機播，改用同一條 TCP 連線傳給 XIAO，
+由 MAX98357A 喇叭播出（接線：`線路圖/XIAO ESP32-S3.png`，BCLK D0、LRC D1、DIN D2）。眼鏡沒連線時照舊用手機播。
+
+| type | 方向 | payload |
+|---|---|---|
+| `0x30` | App → 眼鏡 | 聲音：PCM 16-bit LE、單聲道、16 kHz，每包 4096 bytes（128 ms） |
+| `0x31` | App → 眼鏡 | 停止：丟掉還沒播的聲音（緊急訊息插播時用），沒有 payload |
+
+- App：`GlassesAudio.kt`（傳送）、`WavPcm.kt`（TTS 的 WAV 轉 16 kHz 單聲道）；`Speaker` 用 `synthesizeToFile` 產生語音。
+- XIAO：收到的聲音存進 PSRAM 緩衝（30 秒），依序播放；開機時會「嗶」一聲，用來確認喇叭接線。
+- 音量：`xiao_cam_hub/config.h` 的 `SPEAKER_VOLUME`（0–100）。
+
 ## 封包格式
 
 ```
@@ -60,19 +91,21 @@ XIAO ESP32S3 連上熱點 ──每秒廣播 UDP "CLEARPATH 8888" 到 port 8889�
 - 超聲波每 120 ms 送一次；App 只採用 1.5 秒內的讀數。
 - 影像要正向（不需旋轉）。若鏡頭裝反，在韌體用 `s->set_vflip()` / `set_hmirror()` 修正。
 
-## 規劃中：眼鏡麥克風（App 尚未實作，格式待組內確認）
+## 眼鏡麥克風（`xiao_cam_hub`）
 
-XIAO ESP32S3 Sense 內建 PDM 麥克風，不用另外接線。聲音沿用同一條 TCP 連線傳給手機，再由手機送 AI 伺服器；
-回答從手機（藍牙耳機）播放，眼鏡不需要喇叭。
+XIAO ESP32S3 Sense 內建 PDM 麥克風（GPIO42 CLK、GPIO41 DATA），不用另外接線。眼鏡連線時，「問問題」改用眼鏡麥克風錄音。
 
-| type | 內容 | payload |
+| type | 方向 | payload |
 |---|---|---|
-| `0x20` | 聲音 | PCM 16-bit LE、單聲道、16 kHz，每包約 100 ms（1600 個樣本 = 3200 bytes） |
-| `0x21` | 按鈕 | 1 byte：`1` = 按下（開始說話）、`0` = 放開（說完） |
+| `0x32` | App → 眼鏡 | 開始錄音，沒有 payload |
+| `0x33` | App → 眼鏡 | 停止錄音，沒有 payload |
+| `0x40` | 眼鏡 → App | 麥克風聲音：PCM 16-bit LE、單聲道、16 kHz，每包 100 ms（1600 個樣本 = 3200 bytes） |
 
-- **有按鈕**（建議，按住說話）：只在按住時送 `0x20`，按下、放開各送一次 `0x21`。按鈕可接 D6 或 D7。
-- **沒有按鈕**：持續送 `0x20`（約 32 KB/s），由 App 的「問問題」按鈕決定何時開始，並自動判斷說完。
-- 導航語音指令仍用手機麥克風（Android 內建辨識只能聽手機麥克風）。
+- 只在 App 要錄音時才送，平常不佔頻寬。
+- 嗶聲從眼鏡喇叭播出，播完才開始錄音，避免錄到喇叭的聲音。
+- 「問問題」不使用 AI 伺服器：眼鏡錄到的問題交給 Android 內建語音辨識（`RecognizerIntent.EXTRA_AUDIO_SOURCE`，需要 Android 13 以上）轉成文字；是指令（導航、停止導航…）就執行，其他問題（「前面有什麼」「這是什麼」）用 YOLO 的辨識結果回答。舊版送 AI 伺服器的程式備份在 `backup/MainActivity.kt.before-remove-ai-ask`。
+- 麥克風太小聲時，調高 `xiao_cam_hub/config.h` 的 `MIC_GAIN`。
+- 導航語音指令（「說話」）仍用手機麥克風：Android 內建語音辨識只能聽手機自己的麥克風。
 
 ## 超聲波接線（XIAO ESP32S3 Sense）
 

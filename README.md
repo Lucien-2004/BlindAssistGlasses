@@ -29,7 +29,7 @@ Android App
 
 The single-controller hardware revision uses the Seeed Studio XIAO ESP32-S3 Sense with its camera expansion board, one centre ultrasonic sensor, an MPU6050 IMU, a QMC5883L compass and a MAX98357A I²S audio amplifier driving an 8 Ω / 1 W speaker. The diagram documents the existing wiring plan with USB 5 V power; the battery and boost converter are intentionally omitted.
 
-![Single XIAO ESP32-S3 Sense hardware wiring diagram](docs/hardware-wiring.svg)
+![Single XIAO ESP32-S3 Sense hardware wiring diagram](docs/hardware-wiring.webp)
 
 | Module | Signal | XIAO pin | GPIO |
 |---|---|---|---|

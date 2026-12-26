@@ -25,6 +25,32 @@ Android App
              User
 ```
 
+## Hardware Wiring
+
+The single-controller hardware revision uses the Seeed Studio XIAO ESP32-S3 Sense with its camera expansion board, one centre ultrasonic sensor, an MPU6050 IMU, a QMC5883L compass and a MAX98357A I²S audio amplifier driving an 8 Ω / 1 W speaker. The diagram documents the existing wiring plan with USB 5 V power; the battery and boost converter are intentionally omitted.
+
+![Single XIAO ESP32-S3 Sense hardware wiring diagram](docs/hardware-wiring.svg)
+
+| Module | Signal | XIAO pin | GPIO |
+|---|---|---|---|
+| MAX98357A | BCLK | D0 | GPIO1 |
+| MAX98357A | LRC / WS | D1 | GPIO2 |
+| MAX98357A | DIN | D2 | GPIO3 |
+| MPU6050 + QMC5883L | SDA | D4 | GPIO5 |
+| MPU6050 + QMC5883L | SCL | D5 | GPIO6 |
+| HC-SR04 (centre) | TRIG | D6 | GPIO43 |
+| HC-SR04 (centre) | ECHO (through voltage divider) | D7 | GPIO44 |
+
+**Power and audio connections**
+
+- XIAO: USB-C 5 V; connect MAX98357A VIN and HC-SR04 VCC to the 5 V rail, with a supply rated for the combined load.
+- MPU6050 and QMC5883L VCC: 3V3. All module grounds must be connected together.
+- HC-SR04 ECHO: connect through a 10 kΩ series resistor to D7, with a 20 kΩ resistor from D7 to GND. Verify the divided voltage before connecting it to the XIAO; never connect a 5 V ECHO output directly to GPIO.
+- Connect the 8 Ω / 1 W speaker across SPK+ and SPK−; do not connect either speaker terminal to ground. Limit audio output to the speaker's rating.
+- For the centre sonar on D6/D7, enable **USB CDC On Boot** in the Arduino IDE.
+
+The hardware drawing is a reconstruction of the documented wiring, not a verified PCB layout. The current centre-sonar pin assignments are documented in [the firmware configuration](esp32/esp32-cam/config.h). Audio wiring is from the separately recorded MAX98357A setup; firmware support should be checked for the selected sketch. Older development milestones below refer to the original three-sensor prototype.
+
 ## Image Specification
 
 | Item | Specification |

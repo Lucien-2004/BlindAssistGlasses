@@ -27,29 +27,32 @@ Android App
 
 ## Hardware Wiring
 
-The single-controller hardware revision uses the Seeed Studio XIAO ESP32-S3 Sense with its camera expansion board, one centre ultrasonic sensor, an MPU6050 IMU, a QMC5883L compass and a MAX98357A I²S audio amplifier driving an 8 Ω / 1 W speaker. The diagram documents the existing wiring plan with USB 5 V power; the battery and boost converter are intentionally omitted.
+The BlindAssistGlasses prototype uses a single Seeed Studio XIAO ESP32-S3 Sense as its main controller, integrating a camera, ultrasonic sensor, MPU6050, QMC5883L and MAX98357A audio amplifier.
 
 ![Single XIAO ESP32-S3 Sense hardware wiring diagram](docs/hardware-wiring.webp)
 
-| Module | Signal | XIAO pin | GPIO |
+### Pin Connections
+
+| Module | Signal | XIAO Pin | GPIO |
 |---|---|---|---|
 | MAX98357A | BCLK | D0 | GPIO1 |
-| MAX98357A | LRC / WS | D1 | GPIO2 |
+| MAX98357A | LRC | D1 | GPIO2 |
 | MAX98357A | DIN | D2 | GPIO3 |
 | MPU6050 + QMC5883L | SDA | D4 | GPIO5 |
 | MPU6050 + QMC5883L | SCL | D5 | GPIO6 |
-| HC-SR04 (centre) | TRIG | D6 | GPIO43 |
-| HC-SR04 (centre) | ECHO (through voltage divider) | D7 | GPIO44 |
+| HC-SR04 | TRIG | D6 | GPIO43 |
+| HC-SR04 | ECHO (via voltage divider) | D7 | GPIO44 |
 
-**Power and audio connections**
+### Power and Audio Connections
 
-- XIAO: USB-C 5 V; connect MAX98357A VIN and HC-SR04 VCC to the 5 V rail, with a supply rated for the combined load.
-- MPU6050 and QMC5883L VCC: 3V3. All module grounds must be connected together.
-- HC-SR04 ECHO: connect through a 10 kΩ series resistor to D7, with a 20 kΩ resistor from D7 to GND. Verify the divided voltage before connecting it to the XIAO; never connect a 5 V ECHO output directly to GPIO.
-- Connect the 8 Ω / 1 W speaker across SPK+ and SPK−; do not connect either speaker terminal to ground. Limit audio output to the speaker's rating.
-- For the centre sonar on D6/D7, enable **USB CDC On Boot** in the Arduino IDE.
+During prototype testing, the system was powered by a 5V USB power bank. No separate battery or boost converter was connected.
 
-The hardware drawing is a reconstruction of the documented wiring, not a verified PCB layout. The current centre-sonar pin assignments are documented in [the firmware configuration](esp32/esp32-cam/config.h). Audio wiring is from the separately recorded MAX98357A setup; firmware support should be checked for the selected sketch. Older development milestones below refer to the original three-sensor prototype.
+- **5V:** MAX98357A and HC-SR04.
+- **3.3V:** MPU6050 and QMC5883L.
+- **GND:** All modules share a common ground.
+- **Voltage Divider:** HC-SR04 ECHO connects to D7 through a 10 kΩ resistor, with a 20 kΩ resistor from D7 to GND. Never connect the 5V ECHO signal directly to the XIAO.
+- **Speaker:** 8Ω / 1W, connected to SPK+ and SPK−. Keep the output within the speaker's power rating.
+- **Arduino IDE:** Enable USB CDC On Boot for D6/D7 ultrasonic operation.
 
 ## Image Specification
 
@@ -120,4 +123,6 @@ The app's 「問問題」 button talks to its AI server; see `docs/ai_server_int
 
 ## Status
 
-🚧 Under Development
+✅ **Core Features Completed** · 🚧 **Ongoing Improvements**
+
+The core functions have been implemented and integrated into a working prototype. Further development focuses on system stability, performance optimization, and user experience.
